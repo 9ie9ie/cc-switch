@@ -62,6 +62,7 @@ fn create_legacy_nullable_logs_table(conn: &Connection) -> Result<(), AppError> 
                 reasoning_output_tokens INTEGER NOT NULL DEFAULT 0,
                 cache_read_tokens INTEGER NOT NULL,
                 cache_creation_tokens INTEGER NOT NULL,
+                cache_creation_tokens_known INTEGER,
                 status_code INTEGER NOT NULL,
                 created_at INTEGER NOT NULL,
                 data_source TEXT,
@@ -69,6 +70,29 @@ fn create_legacy_nullable_logs_table(conn: &Connection) -> Result<(), AppError> 
             )",
         [],
     )?;
+    Ok(())
+}
+
+#[test]
+fn migrating_opencode_cache_writes_does_not_infer_presence() -> Result<(), AppError> {
+    let conn = Connection::open_in_memory()?;
+    conn.execute_batch(
+        "CREATE TABLE proxy_request_logs (
+             request_id TEXT PRIMARY KEY, data_source TEXT, cache_creation_tokens INTEGER
+         );
+         INSERT INTO proxy_request_logs VALUES
+             ('zero', 'opencode_session', 0), ('positive', 'opencode_session', 64);",
+    )?;
+    Database::set_user_version(&conn, crate::database::SCHEMA_VERSION)?;
+    Database::apply_schema_migrations_on_conn(&conn)?;
+    let unchanged: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM proxy_request_logs WHERE cache_creation_tokens_known IS NULL
+         AND ((request_id = 'zero' AND cache_creation_tokens = 0)
+           OR (request_id = 'positive' AND cache_creation_tokens = 64))",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(unchanged, 2);
     Ok(())
 }
 

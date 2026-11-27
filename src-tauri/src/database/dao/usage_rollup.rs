@@ -398,6 +398,74 @@ mod tests {
     }
 
     #[test]
+    fn opencode_cache_write_dedup_survives_pruning_across_midnight() -> Result<(), AppError> {
+        let cutoff = local_dt(2020, 1, 16, 0, 0, 0).timestamp();
+        for (known, session_writes, proxy_writes, distinct) in [
+            (Some(true), 0, 64, true),
+            (Some(false), 0, 64, false),
+            (None, 0, 64, false),
+            (Some(true), 0, 0, false),
+            (Some(true), 64, 64, false),
+            (None, 8, 64, true),
+        ] {
+            let db = Database::memory()?;
+            {
+                let conn = crate::database::lock_conn!(db.conn);
+                conn.execute(
+                    "INSERT INTO proxy_request_logs (
+                        request_id, provider_id, app_type, model, input_tokens, output_tokens,
+                        cache_creation_tokens, cache_creation_tokens_known,
+                        latency_ms, status_code, created_at, data_source, total_cost_usd
+                     ) VALUES
+                        ('s', '_opencode_session', 'opencode', 'm', 100, 10, ?1, ?2,
+                         10, 200, ?3 + 1, 'opencode_session', '0.125'),
+                        ('p', 'provider', 'opencode', 'm', 100, 10, ?4, NULL,
+                         10, 200, ?3 - 1, 'proxy', '0.5')",
+                    rusqlite::params![session_writes, known, cutoff, proxy_writes],
+                )?;
+            }
+            let check = || -> Result<(), AppError> {
+                let s = db.get_usage_summary(None, None, Some("opencode"), None, None)?;
+                let expected = if distinct {
+                    (2, "0.625000")
+                } else {
+                    (1, "0.500000")
+                };
+                assert_eq!(
+                    (s.total_requests, s.total_cost.as_str()),
+                    expected,
+                    "known={known:?}, session={session_writes}, proxy={proxy_writes}"
+                );
+                assert_eq!(
+                    s.total_cache_creation_tokens,
+                    proxy_writes + if distinct { session_writes } else { 0 }
+                );
+                Ok(())
+            };
+            check()?;
+            // Only a distinct session may outlive the detail row of its proxy candidate.
+            {
+                let conn = crate::database::lock_conn!(db.conn);
+                assert_eq!(
+                    Database::do_rollup_and_prune(&conn, cutoff)?,
+                    u64::from(distinct)
+                );
+            }
+            check()?;
+            {
+                let conn = crate::database::lock_conn!(db.conn);
+                assert_eq!(
+                    Database::do_rollup_and_prune(&conn, cutoff + 86_400)?,
+                    2 - u64::from(distinct)
+                );
+                assert_eq!(Database::do_rollup_and_prune(&conn, cutoff + 86_400)?, 0);
+            }
+            check()?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_rollup_normalizes_total_cache_semantics_to_fresh() -> Result<(), AppError> {
         let db = Database::memory()?;
         let old_ts = chrono::Utc::now().timestamp() - 40 * 86400;

@@ -28,6 +28,9 @@ use crate::services::session_usage::{
     parse_timestamp_millis, update_sync_state, update_sync_state_on_conn, EstimatedTiming,
     SessionSyncResult,
 };
+use crate::services::session_usage_codex_sidebar::{
+    claim_sidebar_request, RolloutProof, UsageCheckpoint,
+};
 use crate::services::sql_helpers::INPUT_TOKEN_SEMANTICS_TOTAL;
 use crate::services::usage_stats::{
     find_model_pricing, has_suspected_codex_session_duplicate,
@@ -287,6 +290,7 @@ struct ParsedTokenEvent {
     request_suffix: Option<String>,
     model: String,
     requested_service_tier: Option<&'static str>,
+    sidebar_proof: Option<RolloutProof>,
     timestamp: Option<String>,
     /// 按事件时间戳估出来的请求耗时（含首字等待）和首字时间；估不出来为 None。
     timing: Option<EstimatedTiming>,
@@ -1188,6 +1192,7 @@ struct PendingUsageRecord {
     model: String,
     turn_id: Option<String>,
     requested_service_tier: Option<&'static str>,
+    sidebar_proof: Option<RolloutProof>,
 }
 
 impl PendingUsageRecord {
@@ -1236,6 +1241,7 @@ fn push_unmatched_usage(
         request_suffix: Some(format!("usage:{}", pending.key)),
         model: pending.model,
         requested_service_tier: pending.requested_service_tier,
+        sidebar_proof: None, // a standalone compaction is not a confirmed bridge sampling event
         timestamp: pending.timestamp,
         timing: None,
     });
@@ -1492,13 +1498,14 @@ fn parse_codex_file(
     file_path: &Path,
     root_thread_id: Option<String>,
 ) -> Result<ParsedCodexFile, AppError> {
-    parse_codex_file_with_index(file_path, root_thread_id, None)
+    parse_codex_file_with_index(file_path, root_thread_id, None, false)
 }
 
 fn parse_codex_file_with_index(
     file_path: &Path,
     root_thread_id: Option<String>,
     rollout_index: Option<&RolloutIndex>,
+    match_sidebar: bool,
 ) -> Result<ParsedCodexFile, AppError> {
     #[cfg(test)]
     tests::record_codex_parse(file_path);
@@ -1546,6 +1553,7 @@ fn parse_codex_file_with_index(
     // A repeated response can cross from a normal count to the compaction path
     // or vice versa. Keep the first physical charge without renumbering later IDs.
     let mut billed_responses = HashMap::new();
+    let mut checkpoint_owners = HashMap::new();
     let mut line_offset = 0i64;
     let mut observed_bytes = 0i64;
     let mut has_billable_tokens = false;
@@ -1895,6 +1903,7 @@ fn parse_codex_file_with_index(
                 });
 
                 let mut replayed_response = false;
+                let mut sidebar_proof = None;
                 let requested_service_tier = nonzero_index.and_then(|_| {
                     if !tiers.same_thread(payload) {
                         return None;
@@ -1918,6 +1927,18 @@ fn parse_codex_file_with_index(
                             )
                     }) {
                         replayed_response = record.already_billed(&mut billed_responses);
+                        sidebar_proof = record.sidebar_proof.filter(|p| {
+                            payload
+                                .get("turn_id")
+                                .is_none_or(|id| id.as_str() == Some(&p.turn))
+                                && info
+                                    .get("total_token_usage")
+                                    .zip(info.get("last_token_usage"))
+                                    .and_then(|(total, last)| {
+                                        UsageCheckpoint::from_rollout(total, last)
+                                    })
+                                    == Some(p.checkpoint)
+                        });
                         record.requested_service_tier
                     } else {
                         tiers.for_usage(payload)
@@ -1932,6 +1953,7 @@ fn parse_codex_file_with_index(
                     request_suffix: None,
                     model: current_model.clone(),
                     requested_service_tier,
+                    sidebar_proof,
                     timestamp,
                     timing,
                 });
@@ -1958,6 +1980,17 @@ fn parse_codex_file_with_index(
                 } else {
                     response_id.to_string()
                 };
+                let sidebar_proof = match_sidebar
+                    .then(|| RolloutProof::from_record(payload, meta_thread_id.as_deref()))
+                    .flatten();
+                if let Some(p) = &sidebar_proof {
+                    let owner = checkpoint_owners
+                        .entry((p.turn.clone(), p.checkpoint))
+                        .or_insert_with(|| Some(p.response.clone()));
+                    if owner.as_ref() != Some(&p.response) {
+                        *owner = None;
+                    }
+                }
                 pending_usage = Some(PendingUsageRecord {
                     key,
                     local_response_id: !response_id.is_empty() && tiers.accepts_settings(payload),
@@ -1969,12 +2002,20 @@ fn parse_codex_file_with_index(
                     model: current_model.clone(),
                     turn_id: turn_id(payload).map(str::to_owned),
                     requested_service_tier: tiers.for_usage(payload),
+                    sidebar_proof,
                 });
             }
             _ => {}
         }
     }
 
+    if checkpoint_owners.values().any(Option::is_none) {
+        for event in &mut token_events {
+            if let Some(p) = &mut event.sidebar_proof {
+                p.ambiguous = checkpoint_owners.get(&(p.turn.clone(), p.checkpoint)) == Some(&None);
+            }
+        }
+    }
     Ok(ParsedCodexFile {
         root_thread_id,
         meta_thread_id,
@@ -3122,11 +3163,17 @@ fn sync_single_codex_file(
         }
     }
 
-    let parsed = parse_codex_file_with_index(
-        file_path,
-        thread_id_from_filename(file_path),
-        Some(rollout_index),
-    )?;
+    let root = thread_id_from_filename(file_path);
+    let match_sidebar: bool = lock_conn!(db.conn)
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM codex_sidebar_event_map
+         WHERE thread_id IN (?1, ?2) AND usage_checkpoint IS NOT NULL AND usage_checkpoint != '')",
+        )?
+        .query_row(
+            rusqlite::params![root, leading_thread_id_from_filename(file_path)],
+            |r| r.get(0),
+        )?;
+    let parsed = parse_codex_file_with_index(file_path, root, Some(rollout_index), match_sidebar)?;
     if !parsed.has_billable_tokens {
         update_codex_sync_state(db, &file_path_str, file_modified, &parsed)?;
         return Ok(CodexFileSyncResult::default());
@@ -3328,6 +3375,20 @@ fn sync_single_codex_file(
         let mut batch_suspected = 0u32;
         for (event, suffix) in batch {
             let request_id = format!("{CODEX_THREAD_REQUEST_ID_PREFIX}:{root_thread_id}:{suffix}");
+            if let Some(proof) = &event.sidebar_proof {
+                if proof.thread == session_thread_id
+                    && claim_sidebar_request(
+                        &tx,
+                        &request_id,
+                        &event.model,
+                        proof,
+                        event.requested_service_tier,
+                    )?
+                {
+                    batch_skipped += 1;
+                    continue;
+                }
+            }
             match insert_codex_session_entry_on_conn(
                 &tx,
                 &request_id,

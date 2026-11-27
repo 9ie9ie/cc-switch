@@ -179,6 +179,7 @@ pub(crate) fn build_responses_usage_from_anthropic(usage: Option<&Value>) -> Val
     let reasoning = u
         .pointer("/output_tokens_details/thinking_tokens")
         .and_then(|v| v.as_u64())
+        .or_else(|| crate::proxy::usage::parser::TokenUsage::reported_reasoning_output_tokens(u))
         .unwrap_or(0);
     let cache_read = u
         .get("cache_read_input_tokens")
@@ -2700,6 +2701,30 @@ mod tests {
                 .unwrap();
         assert_eq!(result["status"], "incomplete");
         assert_eq!(result["incomplete_details"]["reason"], "max_output_tokens");
+    }
+
+    #[test]
+    fn responses_usage_keeps_reported_reasoning_without_billing_it_twice() {
+        for (fields, expected) in [
+            (json!({"reasoning_output_tokens": 7}), 7),
+            (json!({"output_tokens_details": {"reasoning_tokens": 5}}), 5),
+            (
+                json!({"reasoning_output_tokens": 7, "output_tokens_details": {"thinking_tokens": 0}}),
+                0,
+            ),
+            (json!({}), 0),
+        ] {
+            let mut usage = fields;
+            usage["input_tokens"] = json!(3);
+            usage["output_tokens"] = json!(11);
+            let converted = build_responses_usage_from_anthropic(Some(&usage));
+            assert_eq!(
+                converted["output_tokens_details"]["reasoning_tokens"],
+                expected
+            );
+            assert_eq!(converted["output_tokens"], 11);
+            assert_eq!(converted["total_tokens"], 14);
+        }
     }
 
     #[test]

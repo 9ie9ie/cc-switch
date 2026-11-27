@@ -594,8 +594,8 @@ fn insert_opencode_message(
             cache_read_tokens, cache_creation_tokens,
             input_cost_usd, output_cost_usd, cache_read_cost_usd, cache_creation_cost_usd, total_cost_usd,
             latency_ms, first_token_ms, status_code, error_message, session_id,
-            provider_type, is_streaming, cost_multiplier, created_at, data_source
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)",
+            provider_type, is_streaming, cost_multiplier, created_at, data_source, cache_creation_tokens_known
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)",
         rusqlite::params![
             request_id,
             "_opencode_session",   // provider_id
@@ -623,6 +623,7 @@ fn insert_opencode_message(
             "1.0",                 // cost_multiplier
             created_at,
             "opencode_session",    // data_source
+            dedup_key.cache_creation_tokens_known,
         ],
     )
     .map_err(|e| AppError::Database(format!("插入 OpenCode 会话日志失败: {e}")))?;
@@ -1105,6 +1106,35 @@ mod tests {
             &explicit_zero,
             "session-opencode",
         )?);
+        Ok(())
+    }
+
+    #[test]
+    fn opencode_import_records_cache_write_presence() -> Result<(), AppError> {
+        let db = Database::memory()?;
+        for (id, write) in [
+            ("missing", None),
+            ("zero", Some(0u32)),
+            ("positive", Some(64)),
+        ] {
+            let mut data = serde_json::json!({
+                "modelID": "test-model", "cost": 0.125,
+                "tokens": {"input": 10, "cache": {"read": 2}}
+            });
+            if let Some(count) = write {
+                data["tokens"]["cache"]["write"] = serde_json::json!(count);
+            }
+            let msg = parse_message_data(&data).unwrap();
+            assert!(insert_opencode_message(&db, id, &msg, "session")?);
+            let conn = lock_conn!(db.conn);
+            let stored: (u32, Option<bool>) = conn.query_row(
+                "SELECT cache_creation_tokens, cache_creation_tokens_known
+                 FROM proxy_request_logs WHERE request_id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            assert_eq!(stored, (write.unwrap_or(0), Some(write.is_some())), "{id}");
+        }
         Ok(())
     }
 

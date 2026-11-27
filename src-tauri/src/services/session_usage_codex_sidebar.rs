@@ -53,7 +53,16 @@ struct SidebarUsageEvent {
     estimated_latency_ms: Option<u64>,
     #[serde(default, deserialize_with = "deserialize_requested_tier")]
     requested_service_tier: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_thread_usage")]
+    thread_token_usage: Option<SidebarTokenUsage>,
     usage: SidebarTokenUsage,
+}
+
+fn deserialize_thread_usage<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<SidebarTokenUsage>, D::Error> {
+    // An unusable checkpoint must not discard the original billable event.
+    Ok(serde_json::from_value(serde_json::Value::deserialize(deserializer)?).ok())
 }
 
 fn deserialize_requested_tier<'de, D: serde::Deserializer<'de>>(
@@ -73,11 +82,100 @@ struct SidebarTokenUsage {
     input_tokens: u64,
     cached_input_tokens: u64,
     #[serde(default)]
-    cache_write_input_tokens: u64,
+    cache_write_input_tokens: Option<u64>,
     output_tokens: u64,
     reasoning_output_tokens: u64,
-    #[allow(dead_code)]
     total_tokens: u64,
+}
+
+// Fixed order and exact integers, not a hash or an estimated delta. Missing
+// fields cannot be substituted with zeros for cross-source identification.
+type Counters = [u64; 6];
+
+impl SidebarTokenUsage {
+    fn counters(&self) -> Option<Counters> {
+        Some([
+            self.input_tokens,
+            self.cached_input_tokens,
+            self.cache_write_input_tokens?,
+            self.output_tokens,
+            self.reasoning_output_tokens,
+            self.total_tokens,
+        ])
+    }
+}
+
+fn rollout_counters(v: &serde_json::Value) -> Option<Counters> {
+    Some([
+        v.get("input_tokens")?.as_u64()?,
+        v.get("cached_input_tokens")?.as_u64()?,
+        v.get("cache_write_input_tokens")?.as_u64()?,
+        v.get("output_tokens")?.as_u64()?,
+        v.get("reasoning_output_tokens")?.as_u64()?,
+        v.get("total_tokens")?.as_u64()?,
+    ])
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct UsageCheckpoint([Counters; 2]);
+
+impl UsageCheckpoint {
+    fn new(total: Counters, last: Counters) -> Option<Self> {
+        let valid = |[input, read, write, output, reasoning, sum]: Counters| {
+            read.checked_add(write).is_some_and(|v| v <= input)
+                && reasoning <= output
+                && input.checked_add(output) == Some(sum)
+        };
+        (last[5] > 0 && valid(total) && valid(last) && total.iter().zip(last).all(|(t, l)| *t >= l))
+            .then_some(Self([total, last]))
+    }
+
+    pub(super) fn from_rollout(
+        total: &serde_json::Value,
+        last: &serde_json::Value,
+    ) -> Option<Self> {
+        Self::new(rollout_counters(total)?, rollout_counters(last)?)
+    }
+
+    fn key(&self) -> String {
+        serde_json::to_string(&self.0).expect("integer arrays serialize")
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct RolloutProof {
+    pub(super) thread: String,
+    pub(super) turn: String,
+    pub(super) response: String,
+    pub(super) checkpoint: UsageCheckpoint,
+    pub(super) ambiguous: bool,
+}
+
+impl RolloutProof {
+    pub(super) fn from_record(p: &serde_json::Value, owner: Option<&str>) -> Option<Self> {
+        let thread = p.get("thread_id")?.as_str()?;
+        if Some(thread) != owner || thread.is_empty() {
+            return None;
+        }
+        Some(Self {
+            thread: thread.to_owned(),
+            turn: p
+                .get("turn_id")?
+                .as_str()
+                .filter(|s| !s.is_empty())?
+                .to_owned(),
+            response: p
+                .get("response_id")?
+                .as_str()
+                .filter(|s| !s.trim().is_empty())?
+                .to_owned(),
+            checkpoint: UsageCheckpoint::from_rollout(
+                p.get("thread_token_usage")?,
+                p.get("usage")?,
+            )?,
+            ambiguous: false,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -106,6 +204,23 @@ impl SidebarUsageEvent {
         self.requested_service_tier
             .as_deref()
             .filter(|_| self.id_matches_scope())
+    }
+
+    fn checkpoint(&self) -> Option<UsageCheckpoint> {
+        let id = self.event_id.strip_prefix(EVENT_ID_PREFIX)?;
+        let (scope, seq) = id.rsplit_once(':')?;
+        if scope != format!("{}:{}", self.thread_id, self.turn_id)
+            || !seq
+                .parse::<u64>()
+                .ok()
+                .is_some_and(|n| n > 0 && n.to_string() == seq)
+        {
+            return None;
+        }
+        UsageCheckpoint::new(
+            self.thread_token_usage.as_ref()?.counters()?,
+            self.usage.counters()?,
+        )
     }
 
     fn validate(&self) -> Result<(), String> {
@@ -137,8 +252,10 @@ impl SidebarUsageEvent {
         let reasoning_output_tokens =
             to_u32("reasoningOutputTokens", self.usage.reasoning_output_tokens)?;
         let cache_read_tokens = to_u32("cachedInputTokens", self.usage.cached_input_tokens)?;
-        let cache_creation_tokens =
-            to_u32("cacheWriteInputTokens", self.usage.cache_write_input_tokens)?;
+        let cache_creation_tokens = to_u32(
+            "cacheWriteInputTokens",
+            self.usage.cache_write_input_tokens.unwrap_or(0),
+        )?;
 
         Ok(TokenUsage {
             input_tokens,
@@ -216,7 +333,7 @@ pub(crate) fn sync_codex_sidebar_usage_with_cursors(
     sync_sidebar_file_with_cursors(db, &sidebar_usage_path(), cursors)
 }
 
-fn sync_codex_sidebar_usage_file(
+pub(super) fn sync_codex_sidebar_usage_file(
     db: &Database,
     path: &Path,
 ) -> Result<SessionSyncResult, AppError> {
@@ -645,8 +762,112 @@ fn insert_sidebar_usage_on_conn(
         })?;
     if inserted > 0 {
         record_sidebar_usage_target_on_conn(conn, event, &event.event_id, "codex_sidebar")?;
+        if let Some(proof) = event.checkpoint() {
+            conn.execute(
+                "UPDATE codex_sidebar_event_map SET usage_checkpoint = ?2 WHERE event_id = ?1",
+                rusqlite::params![event.event_id, proof.key()],
+            )?;
+        }
     }
     Ok(inserted > 0)
+}
+
+/// Rollout arrived second. Claim only a unique, self-owned sidebar detail
+/// with an exact thread checkpoint and last usage. Caller holds the rollout transaction.
+pub(super) fn claim_sidebar_request(
+    conn: &rusqlite::Connection,
+    request_id: &str,
+    model: &str,
+    proof: &RolloutProof,
+    requested_tier: Option<&str>,
+) -> Result<bool, AppError> {
+    let key = proof.checkpoint.key();
+    // The alias outlives detail pruning. A cursor rewind must not rebill a rollup.
+    let mapped: Option<String> = conn
+        .prepare_cached(
+            "SELECT event_id FROM codex_sidebar_event_map
+          WHERE rollout_request_id = ?1 AND rollout_response_id = ?2
+            AND thread_id = ?3 AND turn_id = ?4 AND usage_checkpoint = ?5
+            AND target_request_id = event_id AND target_data_source = 'codex_sidebar'",
+        )?
+        .query_row(
+            rusqlite::params![request_id, proof.response, proof.thread, proof.turn, key],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let replay = mapped.is_some();
+    if replay && requested_tier.is_none() {
+        return Ok(true);
+    }
+    let event_id = match mapped {
+        Some(id) => id,
+        None if proof.ambiguous => return Ok(false),
+        None => {
+            let id: Option<String> = conn
+                .prepare_cached(
+                    "SELECT event_id FROM codex_sidebar_event_map
+                  WHERE thread_id = ?1 AND turn_id = ?2 AND usage_checkpoint = ?3
+                    AND target_request_id = event_id AND target_data_source = 'codex_sidebar'
+                    AND rollout_request_id IS NULL AND rollout_response_id IS NULL
+                    AND (SELECT COUNT(*) FROM codex_sidebar_event_map
+                         WHERE thread_id = ?1 AND turn_id = ?2 AND usage_checkpoint = ?3) = 1
+                    AND NOT EXISTS (SELECT 1 FROM proxy_request_logs WHERE request_id = ?4)",
+                )?
+                .query_row(
+                    rusqlite::params![proof.thread, proof.turn, key, request_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(id) = id else {
+                return Ok(false);
+            };
+            id
+        }
+    };
+    let [input, read, write, output, reasoning, _] = proof.checkpoint.0[1];
+    if [input, read, write, output, reasoning]
+        .into_iter()
+        .any(|n| n > u64::from(u32::MAX))
+    {
+        return Ok(false);
+    }
+    let tier_missing: Option<bool> = conn
+        .prepare_cached(
+            "SELECT requested_service_tier IS NULL FROM proxy_request_logs
+          WHERE request_id = ?1 AND session_id = ?2 AND app_type = 'codex'
+            AND data_source = 'codex_sidebar' AND status_code = 200
+            AND model = ?3 COLLATE NOCASE AND input_token_semantics = ?4
+            AND input_tokens = ?5 AND cache_read_tokens = ?6
+            AND cache_creation_tokens = ?7 AND output_tokens = ?8 AND reasoning_output_tokens = ?9",
+        )?
+        .query_row(
+            rusqlite::params![
+                event_id,
+                proof.thread,
+                model,
+                INPUT_TOKEN_SEMANTICS_TOTAL,
+                input as i64,
+                read as i64,
+                write as i64,
+                output as i64,
+                reasoning as i64
+            ],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(tier_missing) = tier_missing else {
+        return Ok(replay);
+    };
+    if !replay && conn.prepare_cached(
+        "UPDATE OR IGNORE codex_sidebar_event_map SET rollout_request_id = ?2, rollout_response_id = ?3
+          WHERE event_id = ?1 AND rollout_request_id IS NULL AND rollout_response_id IS NULL"
+    )?.execute(rusqlite::params![event_id, request_id, proof.response])? != 1 {
+        return Ok(false);
+    }
+    if tier_missing {
+        fill_missing_tier(conn, &event_id, requested_tier)?;
+    }
+    Ok(true)
 }
 
 // A repeated event is bound to its original target, even after detail pruning.
@@ -660,7 +881,7 @@ fn enrich_recorded_sidebar_usage_on_conn(
 ) -> Result<Option<bool>, AppError> {
     let mapping = conn
         .query_row(
-            "SELECT target_request_id, target_data_source, thread_id, turn_id
+            "SELECT target_request_id, target_data_source, thread_id, turn_id, usage_checkpoint
          FROM codex_sidebar_event_map WHERE event_id = ?1",
             [&event.event_id],
             |row| {
@@ -669,18 +890,21 @@ fn enrich_recorded_sidebar_usage_on_conn(
                     row.get::<_, Option<String>>(1)?,
                     row.get::<_, String>(2)?,
                     row.get::<_, String>(3)?,
+                    row.get::<_, Option<String>>(4)?,
                 ))
             },
         )
         .optional()?;
     let target = match mapping {
-        Some((_, _, thread_id, turn_id))
+        Some((_, _, thread_id, turn_id, _))
             if thread_id != event.thread_id || turn_id != event.turn_id =>
         {
             return Ok(Some(false));
         }
-        Some((Some(request_id), Some(data_source), _, _)) => (request_id, data_source),
-        Some((Some(_), None, _, _)) => return Ok(Some(false)),
+        Some((Some(request_id), Some(data_source), _, _, checkpoint)) => {
+            (request_id, data_source, checkpoint)
+        }
+        Some((Some(_), None, _, _, _)) => return Ok(Some(false)),
         _ => {
             let Some(data_source) = request_data_source_on_conn(conn, &event.event_id)? else {
                 // A timing-only mapping does not mean the first usage was imported.
@@ -700,9 +924,37 @@ fn enrich_recorded_sidebar_usage_on_conn(
                     target_data_source = excluded.target_data_source",
                 rusqlite::params![event.event_id, data_source, event.thread_id, event.turn_id],
             )?;
-            (event.event_id.clone(), data_source)
+            (event.event_id.clone(), data_source, None)
         }
     };
+    if let (Some(stored), Some(current)) = (target.2.as_deref(), event.checkpoint()) {
+        let key = current.key();
+        if stored != key {
+            let prior = serde_json::from_str::<[Counters; 2]>(stored).ok();
+            let same_billable = prior.is_some_and(|old| {
+                old.iter()
+                    .zip(current.0)
+                    .all(|(a, b)| [0, 1, 2, 3, 5].iter().all(|&i| a[i] == b[i]))
+            });
+            if !same_billable {
+                // A restarted observer can reuse an ordinal for another request.
+                // Disqualify unclaimed evidence; never reassign a claimed alias.
+                conn.execute(
+                    "UPDATE codex_sidebar_event_map SET usage_checkpoint = ''
+                    WHERE event_id = ?1 AND rollout_request_id IS NULL AND usage_checkpoint != ''",
+                    [&event.event_id],
+                )?;
+                return Ok(Some(false));
+            }
+            if prior.is_some_and(|old| old.iter().zip(current.0).all(|(a, b)| b[4] >= a[4])) {
+                conn.execute(
+                    "UPDATE codex_sidebar_event_map SET usage_checkpoint = ?2
+                    WHERE event_id = ?1 AND rollout_request_id IS NULL",
+                    rusqlite::params![event.event_id, key],
+                )?;
+            }
+        }
+    }
     let mut updated = conn.execute(
         "UPDATE proxy_request_logs SET reasoning_output_tokens = ?2
          WHERE request_id = ?1 AND app_type = 'codex'

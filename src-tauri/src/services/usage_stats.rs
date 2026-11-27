@@ -779,6 +779,27 @@ fn session_proxy_model_match_sql(
     )
 }
 
+/// OpenCode 明确上报的 0 只匹配 0；标记为 0（缺报）或 NULL（旧行）时才放宽匹配。
+fn session_proxy_cache_creation_match_sql(proxy: &str, session: &str, source: &str) -> String {
+    format!(
+        "(
+            {proxy}.cache_creation_tokens = {session}.cache_creation_tokens
+            OR (
+                {session}.cache_creation_tokens = 0
+                AND (
+                    {source} IN ('codex_session', 'gemini_session')
+                    OR ({source} = 'opencode_session' AND COALESCE({session}.cache_creation_tokens_known, 0) = 0)
+                )
+            )
+            OR (
+                {proxy}.cache_creation_tokens = 0
+                AND {proxy}.input_token_semantics = {INPUT_TOKEN_SEMANTICS_LEGACY}
+                AND {source} = 'codex_session'
+            )
+        )"
+    )
+}
+
 pub(crate) fn effective_usage_log_filter(log_alias: &str) -> String {
     let data_source = data_source_expr(log_alias);
     let proxy_data_source = data_source_expr("proxy_dedup");
@@ -791,6 +812,8 @@ pub(crate) fn effective_usage_log_filter(log_alias: &str) -> String {
         &format!("{log_alias}.app_type"),
         &data_source,
     );
+    let cache_creation_match =
+        session_proxy_cache_creation_match_sql("proxy_dedup", log_alias, &data_source);
     format!(
         "NOT (
             {data_source} IN ('session_log', 'codex_session', 'codex_sidebar', 'gemini_session', 'opencode_session')
@@ -809,18 +832,7 @@ pub(crate) fn effective_usage_log_filter(log_alias: &str) -> String {
                       OR {log_alias}.reasoning_output_tokens = 0
                   )
                   AND proxy_dedup.cache_read_tokens = {log_alias}.cache_read_tokens
-                  AND (
-                      proxy_dedup.cache_creation_tokens = {log_alias}.cache_creation_tokens
-                      OR (
-                          {log_alias}.cache_creation_tokens = 0
-                          AND {data_source} IN ('codex_session', 'gemini_session', 'opencode_session')
-                      )
-                      OR (
-                          proxy_dedup.cache_creation_tokens = 0
-                          AND proxy_dedup.input_token_semantics = {INPUT_TOKEN_SEMANTICS_LEGACY}
-                          AND {data_source} = 'codex_session'
-                      )
-                  )
+                  AND {cache_creation_match}
                   AND proxy_dedup.created_at BETWEEN
                       {log_alias}.created_at - {SESSION_PROXY_DEDUP_WINDOW_SECONDS}
                       AND {log_alias}.created_at + {SESSION_PROXY_DEDUP_WINDOW_SECONDS}
@@ -887,6 +899,8 @@ pub(crate) fn effective_usage_log_filter_for_range(
         "dedup_s.app_type",
         &ds_source,
     );
+    let cache_creation_match =
+        session_proxy_cache_creation_match_sql("dedup_p", "dedup_s", &ds_source);
     Ok(format!(
         "{log_alias}.rowid NOT IN (
             SELECT dedup_s.rowid
@@ -908,18 +922,7 @@ pub(crate) fn effective_usage_log_filter_for_range(
              AND dedup_s.created_at BETWEEN
                  dedup_p.created_at - {SESSION_PROXY_DEDUP_WINDOW_SECONDS}
                  AND dedup_p.created_at + {SESSION_PROXY_DEDUP_WINDOW_SECONDS}
-             AND (
-                 dedup_p.cache_creation_tokens = dedup_s.cache_creation_tokens
-                 OR (
-                     dedup_s.cache_creation_tokens = 0
-                     AND {ds_source} IN ('codex_session', 'gemini_session', 'opencode_session')
-                 )
-                 OR (
-                     dedup_p.cache_creation_tokens = 0
-                     AND dedup_p.input_token_semantics = {INPUT_TOKEN_SEMANTICS_LEGACY}
-                     AND {ds_source} = 'codex_session'
-                 )
-             )
+             AND {cache_creation_match}
              AND {model_match}
             WHERE {dp_source} = 'proxy'
               AND dedup_p.status_code >= 200

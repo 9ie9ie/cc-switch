@@ -258,7 +258,7 @@ impl Database {
             duration_ms INTEGER, status_code INTEGER NOT NULL, error_message TEXT, session_id TEXT,
             provider_type TEXT, is_streaming INTEGER NOT NULL DEFAULT 0,
             cost_multiplier TEXT NOT NULL DEFAULT '1.0', created_at INTEGER NOT NULL,
-            data_source TEXT NOT NULL DEFAULT 'proxy'
+            data_source TEXT NOT NULL DEFAULT 'proxy', cache_creation_tokens_known INTEGER
         )", []).map_err(|e| AppError::Database(e.to_string()))?;
 
         conn.execute("CREATE INDEX IF NOT EXISTS idx_request_logs_provider ON proxy_request_logs(provider_id, app_type)", [])
@@ -980,7 +980,8 @@ impl Database {
             total_cost_usd TEXT NOT NULL DEFAULT '0', latency_ms INTEGER NOT NULL, first_token_ms INTEGER,
             duration_ms INTEGER, status_code INTEGER NOT NULL, error_message TEXT, session_id TEXT,
             provider_type TEXT, is_streaming INTEGER NOT NULL DEFAULT 0,
-            cost_multiplier TEXT NOT NULL DEFAULT '1.0', created_at INTEGER NOT NULL
+            cost_multiplier TEXT NOT NULL DEFAULT '1.0', created_at INTEGER NOT NULL,
+            cache_creation_tokens_known INTEGER
         )", [])?;
 
         // 为已存在的表添加新字段
@@ -4017,6 +4018,12 @@ impl Database {
                 "reasoning_output_tokens",
                 "INTEGER NOT NULL DEFAULT 0",
             )?;
+            Self::add_column_if_missing(
+                conn,
+                "proxy_request_logs",
+                "cache_creation_tokens_known",
+                "INTEGER",
+            )?;
         }
         if Self::table_exists(conn, "usage_daily_rollups")? {
             Self::add_column_if_missing(
@@ -4055,6 +4062,23 @@ impl Database {
             [],
         )
         .map_err(|error| AppError::Database(format!("创建 Codex 侧边栏事件映射表失败: {error}")))?;
+        for column in [
+            "usage_checkpoint",
+            "rollout_request_id",
+            "rollout_response_id",
+        ] {
+            Self::add_column_if_missing(conn, "codex_sidebar_event_map", column, "TEXT")?;
+        }
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_sidebar_usage_checkpoint
+                ON codex_sidebar_event_map(thread_id, turn_id, usage_checkpoint)
+                WHERE usage_checkpoint IS NOT NULL;
+             CREATE UNIQUE INDEX IF NOT EXISTS idx_sidebar_rollout_request
+                ON codex_sidebar_event_map(rollout_request_id) WHERE rollout_request_id IS NOT NULL;
+             CREATE UNIQUE INDEX IF NOT EXISTS idx_sidebar_rollout_response
+                ON codex_sidebar_event_map(thread_id, turn_id, rollout_response_id)
+                WHERE rollout_response_id IS NOT NULL;",
+        )?;
         Ok(())
     }
 
@@ -4210,6 +4234,28 @@ impl Database {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sidebar_reverse_alias_upgrade_never_invents_checkpoint_evidence() -> Result<(), AppError> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch(
+            "CREATE TABLE codex_sidebar_event_map (
+                event_id TEXT PRIMARY KEY, target_request_id TEXT, target_data_source TEXT,
+                thread_id TEXT NOT NULL, turn_id TEXT NOT NULL, duration_ms INTEGER, first_token_ms INTEGER);
+             INSERT INTO codex_sidebar_event_map VALUES ('event','event','codex_sidebar','t','u',7200,225);",
+        )?;
+        for _ in 0..2 {
+            Database::ensure_codex_sidebar_event_map_table(&conn)?;
+        }
+        let unchanged: bool = conn.query_row(
+            "SELECT usage_checkpoint IS NULL AND rollout_request_id IS NULL AND rollout_response_id IS NULL
+                    AND duration_ms = 7200 AND first_token_ms = 225
+               FROM codex_sidebar_event_map WHERE event_id = 'event'",
+            [], |r| r.get(0),
+        )?;
+        assert!(unchanged);
+        Ok(())
+    }
 
     #[test]
     fn migrate_v23_to_v24_preserves_existing_session_cursors() -> Result<(), AppError> {

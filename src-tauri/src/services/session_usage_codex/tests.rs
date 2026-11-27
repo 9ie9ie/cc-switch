@@ -344,6 +344,320 @@ fn in_turn(mut event: serde_json::Value, turn: &str) -> serde_json::Value {
     event
 }
 
+fn sidebar_sample(thread: &str, turn: &str, seq: u64, n: u64, tier: &str) -> serde_json::Value {
+    let counters = |n: u64| {
+        serde_json::json!({"inputTokens":100*n, "cachedInputTokens":10*n,
+        "cacheWriteInputTokens":5*n, "outputTokens":20*n, "reasoningOutputTokens":7*n, "totalTokens":120*n})
+    };
+    serde_json::json!({"schemaVersion":1,"threadId":thread,"turnId":turn,
+        "eventId":format!("codex_sidebar:usage-v1:{thread}:{turn}:{seq}"),"model":"gpt-5.6-sol",
+        "completedAtMs":1_800_000_000_000i64,"estimatedLatencyMs":2400,"requestedServiceTier":tier,
+        "usage":counters(1),"threadTokenUsage":counters(n)})
+}
+
+fn rollout_sample(thread: &str, turn: &str, response: &str, n: u64) -> [serde_json::Value; 2] {
+    let counters = |n: u64| {
+        serde_json::json!({"input_tokens":100*n, "cached_input_tokens":10*n,
+        "cache_write_input_tokens":5*n, "output_tokens":20*n, "reasoning_output_tokens":7*n, "total_tokens":120*n})
+    };
+    let ts = "2026-07-10T03:00:02Z";
+    [
+        serde_json::json!({"type":"token_usage_record","timestamp":ts,"payload":{"thread_id":thread,
+        "turn_id":turn,"response_id":response,"usage":counters(1),"turn_token_usage":counters(1),
+        "thread_token_usage":counters(n)}}),
+        serde_json::json!({"type":"event_msg","timestamp":ts,"payload":{"type":"token_count",
+        "info":{"total_token_usage":counters(n),"last_token_usage":counters(1)}}}),
+    ]
+}
+
+#[test]
+fn sidebar_first_reverse_alias_preserves_price_and_speed_through_replay() -> Result<(), AppError> {
+    use crate::services::session_usage_codex_sidebar::sync_codex_sidebar_usage_file;
+    let db = Database::memory()?;
+    let dir = tempdir().unwrap();
+    let spool = dir.path().join("side.jsonl");
+    let file = rollout_path(dir.path(), PARENT_ID);
+    let event = sidebar_sample(PARENT_ID, "a", 3, 8, "fast");
+    let id = event["eventId"].as_str().unwrap();
+    let timing = serde_json::json!({"schemaVersion":1,"threadId":PARENT_ID,"turnId":"a",
+        "eventId":format!("codex_sidebar:timing-v1:{PARENT_ID}:a"),"targetEventId":id,
+        "completedAtMs":1_800_000_000_000i64,"durationMs":7200,"firstTokenMs":225});
+    write_jsonl(
+        &spool,
+        &[
+            event.clone(),
+            timing,
+            sidebar_sample(PARENT_ID, "b", 1, 13, "default"),
+        ],
+    );
+    sync_codex_sidebar_usage_file(&db, &spool)?;
+    let snapshot = || -> Result<_, AppError> {
+        let conn = lock_conn!(db.conn);
+        let mut stmt = conn.prepare(
+            "SELECT requested_service_tier,cost_multiplier,total_cost_usd,
+            latency_ms,first_token_ms,duration_ms FROM proxy_request_logs ORDER BY request_id",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, Option<i64>>(4)?,
+                    r.get::<_, Option<i64>>(5)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    };
+    let before = snapshot()?;
+    assert_eq!(before.len(), 2);
+    assert_eq!(
+        (
+            &*before[0].0,
+            before[0].1.parse::<Decimal>().unwrap(),
+            before[0].3,
+            before[0].4,
+            before[0].5
+        ),
+        ("fast", Decimal::from(2), 2400, Some(225), Some(7200))
+    );
+    assert_eq!(before[1].0, "default");
+    let base = before[1].2.parse::<Decimal>().unwrap();
+    assert!(base > Decimal::ZERO);
+    assert_eq!(
+        before[0].2.parse::<Decimal>().unwrap(),
+        base * Decimal::from(2)
+    );
+    let mut lines = vec![session_meta(PARENT_ID), in_turn(turn_context(), "a")];
+    lines.extend(rollout_sample(PARENT_ID, "a", "resp-A", 8));
+    lines.push(in_turn(turn_context(), "b"));
+    lines.extend(rollout_sample(PARENT_ID, "b", "resp-B", 13));
+    write_jsonl(&file, &lines);
+    for _ in 0..2 {
+        lock_conn!(db.conn).execute("DELETE FROM session_log_sync", [])?;
+        let result = sync_test_file(&db, &file, &[&file])?;
+        assert_eq!((result.imported, result.skipped), (0, 2));
+        assert_eq!(sync_codex_sidebar_usage_file(&db, &spool)?.imported, 0);
+        assert_eq!(snapshot()?, before);
+    }
+    let conn = lock_conn!(db.conn);
+    let (req, resp): (String, String) = conn.query_row(
+        "SELECT rollout_request_id,rollout_response_id
+        FROM codex_sidebar_event_map WHERE event_id = ?1",
+        [id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    assert_eq!(
+        req,
+        format!("{CODEX_THREAD_REQUEST_ID_PREFIX}:{PARENT_ID}:1")
+    );
+    assert_eq!(resp, "resp-A");
+    drop(conn);
+    // Retention may have rolled up and pruned details. An existing alias is
+    // still authoritative, but this operation must not recreate either row.
+    lock_conn!(db.conn).execute("DELETE FROM proxy_request_logs", [])?;
+    lock_conn!(db.conn).execute("DELETE FROM session_log_sync", [])?;
+    assert_eq!(sync_test_file(&db, &file, &[&file])?.imported, 0);
+    assert!(snapshot()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn sidebar_first_reverse_fills_only_a_missing_tier_on_claim_or_replay() -> Result<(), AppError> {
+    use crate::services::session_usage_codex_sidebar::sync_codex_sidebar_usage_file;
+    for (old, first, later, expected) in [
+        (None, Some("priority"), "default", "fast"),
+        (None, None, "priority", "fast"),
+        (Some("fast"), Some("default"), "default", "fast"),
+        (Some("default"), Some("fast"), "fast", "default"),
+    ] {
+        let db = Database::memory()?;
+        let dir = tempdir().unwrap();
+        let spool = dir.path().join("side.jsonl");
+        let file = rollout_path(dir.path(), PARENT_ID);
+        let mut event = sidebar_sample(PARENT_ID, "a", 1, 8, "default");
+        event["requestedServiceTier"] = serde_json::json!(old);
+        write_jsonl(&spool, &[event]);
+        sync_codex_sidebar_usage_file(&db, &spool)?;
+        let initial = if old == Some("fast") {
+            ("2.50", "0.250")
+        } else {
+            ("1.25", "0.125")
+        };
+        lock_conn!(db.conn).execute(
+            "UPDATE proxy_request_logs SET cost_multiplier=?1,total_cost_usd=?2",
+            rusqlite::params![initial.0, initial.1],
+        )?;
+        for (i, tier) in [first, Some(later), Some(later)].into_iter().enumerate() {
+            let mut context = in_turn(turn_context(), "a");
+            context["payload"]["service_tier"] = serde_json::json!(tier);
+            let mut lines = vec![session_meta(PARENT_ID), context];
+            lines.extend(rollout_sample(PARENT_ID, "a", "r1", 8));
+            write_jsonl(&file, &lines);
+            lock_conn!(db.conn).execute("DELETE FROM session_log_sync", [])?;
+            assert_eq!(sync_test_file(&db, &file, &[&file])?.imported, 0);
+            let (rows,stored,mult,total,speed):(i64,Option<String>,String,String,i64)=lock_conn!(db.conn).query_row(
+                "SELECT COUNT(*),requested_service_tier,cost_multiplier,total_cost_usd,latency_ms FROM proxy_request_logs",
+                [],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?;
+            let selected = if i == 0 && first.is_none() {
+                None
+            } else {
+                Some(expected)
+            };
+            assert_eq!((rows, stored.as_deref(), speed), (1, selected, 2400));
+            let m = if selected == Some("fast") {
+                Decimal::new(25, 1)
+            } else {
+                Decimal::new(125, 2)
+            };
+            assert_eq!(mult.parse::<Decimal>().unwrap(), m);
+            assert_eq!(total.parse::<Decimal>().unwrap(), m / Decimal::TEN);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn sidebar_first_reverse_late_collision_neither_steals_nor_rebills_an_alias() -> Result<(), AppError>
+{
+    use crate::services::session_usage_codex_sidebar::sync_codex_sidebar_usage_file;
+    let db = Database::memory()?;
+    let dir = tempdir().unwrap();
+    let spool = dir.path().join("side.jsonl");
+    let file = rollout_path(dir.path(), PARENT_ID);
+    write_jsonl(&spool, &[sidebar_sample(PARENT_ID, "a", 1, 8, "fast")]);
+    sync_codex_sidebar_usage_file(&db, &spool)?;
+    let mut lines = vec![session_meta(PARENT_ID), in_turn(turn_context(), "a")];
+    lines.extend(rollout_sample(PARENT_ID, "a", "original", 8));
+    write_jsonl(&file, &lines);
+    assert_eq!(sync_test_file(&db, &file, &[&file])?.imported, 0);
+    lines.extend(rollout_sample(PARENT_ID, "a", "intervening", 9));
+    lines.extend(rollout_sample(PARENT_ID, "a", "different-response", 8));
+    write_jsonl(&file, &lines);
+    for expected in [2, 0] {
+        lock_conn!(db.conn).execute("DELETE FROM session_log_sync", [])?;
+        assert_eq!(sync_test_file(&db, &file, &[&file])?.imported, expected);
+        let conn = lock_conn!(db.conn);
+        assert_eq!(
+            conn.query_row("SELECT COUNT(*) FROM proxy_request_logs", [], |r| r
+                .get::<_, i64>(0))?,
+            3
+        );
+        assert_eq!(
+            conn.query_row(
+                "SELECT rollout_response_id FROM codex_sidebar_event_map",
+                [],
+                |r| r.get::<_, String>(0)
+            )?,
+            "original"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn sidebar_first_reverse_requires_exact_scope_checkpoint_and_last_usage() -> Result<(), AppError> {
+    use crate::services::session_usage_codex_sidebar::sync_codex_sidebar_usage_file;
+    for case in [
+        "other-thread",
+        "other-turn",
+        "other-request",
+        "missing-turn",
+        "missing-response",
+        "legacy-side",
+        "partial-last",
+        "wrong-turn-total",
+        "mismatched-last",
+        "ambiguous-side",
+        "ambiguous-rollout",
+    ] {
+        let db = Database::memory()?;
+        let dir = tempdir().unwrap();
+        let spool = dir.path().join("side.jsonl");
+        let mut sidebar = sidebar_sample(PARENT_ID, "a", 1, 8, "fast");
+        if case == "legacy-side" {
+            sidebar.as_object_mut().unwrap().remove("threadTokenUsage");
+        }
+        if case == "partial-last" {
+            sidebar["usage"]
+                .as_object_mut()
+                .unwrap()
+                .remove("cacheWriteInputTokens");
+        }
+        let mut sides = vec![sidebar];
+        if case == "ambiguous-side" {
+            sides.push(sidebar_sample(PARENT_ID, "a", 2, 8, "fast"));
+        }
+        write_jsonl(&spool, &sides);
+        assert_eq!(
+            sync_codex_sidebar_usage_file(&db, &spool)?.imported as usize,
+            sides.len()
+        );
+        let thread = if case == "other-thread" {
+            CHILD_A_ID
+        } else {
+            PARENT_ID
+        };
+        let turn = if case == "other-turn" { "b" } else { "a" };
+        let file = rollout_path(dir.path(), thread);
+        let [mut record, mut count] = rollout_sample(
+            thread,
+            turn,
+            "r1",
+            if case == "other-request" { 9 } else { 8 },
+        );
+        match case {
+            "missing-turn" => {
+                record["payload"].as_object_mut().unwrap().remove("turn_id");
+            }
+            "missing-response" => {
+                record["payload"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("response_id");
+            }
+            "wrong-turn-total" => {
+                record["payload"]["turn_token_usage"] =
+                    record["payload"]["thread_token_usage"].clone();
+                record["payload"]["thread_token_usage"] = record["payload"]["usage"].clone();
+            }
+            "mismatched-last" => {
+                for v in [
+                    &mut record["payload"]["usage"],
+                    &mut count["payload"]["info"]["last_token_usage"],
+                ] {
+                    v["reasoning_output_tokens"] = 6.into();
+                }
+            }
+            _ => {}
+        }
+        let mut lines = vec![
+            session_meta(thread),
+            in_turn(turn_context(), turn),
+            record,
+            count,
+        ];
+        if case == "ambiguous-rollout" {
+            lines.extend(rollout_sample(thread, turn, "r2", 8));
+        }
+        write_jsonl(&file, &lines);
+        assert_eq!(sync_test_file(&db, &file, &[&file])?.imported, 1, "{case}");
+        let conn = lock_conn!(db.conn);
+        let n: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM codex_sidebar_event_map WHERE rollout_request_id IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(n, 0, "{case}");
+        let n: usize =
+            conn.query_row("SELECT COUNT(*) FROM proxy_request_logs", [], |r| r.get(0))?;
+        assert_eq!(n, sides.len() + 1, "{case}");
+    }
+    Ok(())
+}
+
 fn assert_rollout_charge(
     db: &Database,
     owner: &str,
@@ -2197,7 +2511,8 @@ fn test_parse_codex_file_recognizes_branch_thread_paginated_continuation() -> Re
     );
 
     let index = build_rollout_index(&[root, file.clone()]);
-    let parsed = parse_codex_file_with_index(&file, thread_id_from_filename(&file), Some(&index))?;
+    let parsed =
+        parse_codex_file_with_index(&file, thread_id_from_filename(&file), Some(&index), false)?;
 
     assert!(
         matches!(parsed.parent, ParentResolution::Continuation { .. }),

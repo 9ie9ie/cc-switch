@@ -899,6 +899,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stream_preserves_reasoning_reported_only_in_final_usage() {
+        let stream = run(concat!(
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_usage\",\"usage\":{\"input_tokens\":3}}}\n\n",
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n",
+            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":11,\"reasoning_output_tokens\":7}}\n\n",
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+        )).await;
+        let completed = stream
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line.strip_prefix("data:")?).ok())
+            .find(|event| event["type"] == "response.completed")
+            .expect("completed response");
+        let usage = &completed["response"]["usage"];
+        assert_eq!(usage["output_tokens_details"]["reasoning_tokens"], 7);
+        assert_eq!(usage["output_tokens"], 11);
+        assert_eq!(usage["total_tokens"], 14);
+    }
+
+    #[tokio::test]
     async fn test_raw_json_error_body_is_not_reported_as_truncated_sse() {
         let merged = run(concat!(
             "{\n",

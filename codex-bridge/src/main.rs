@@ -308,6 +308,8 @@ struct UsageRecord {
     completed_at_ms: i64,
     usage: UsageBreakdown,
     #[serde(skip_serializing_if = "Option::is_none")]
+    thread_token_usage: Option<UsageBreakdown>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     estimated_latency_ms: Option<u64>,
 }
 
@@ -813,8 +815,19 @@ impl BridgeState {
             return None;
         }
 
-        let total = UsageBreakdown::from_value(value.pointer("/params/tokenUsage/total")?)?;
-        let last = UsageBreakdown::from_value(value.pointer("/params/tokenUsage/last")?)?;
+        let raw_total = value.pointer("/params/tokenUsage/total")?;
+        let raw_last = value.pointer("/params/tokenUsage/last")?;
+        let total = UsageBreakdown::from_value(raw_total)?;
+        let last = UsageBreakdown::from_value(raw_last)?;
+        // Zero is a billing fallback on older wires, not evidence for deduplication.
+        let thread_token_usage = [raw_total, raw_last]
+            .iter()
+            .all(|v| {
+                v.get("cacheWriteInputTokens")
+                    .and_then(nonnegative_u64)
+                    .is_some()
+            })
+            .then_some(total);
         let turn = self.threads.get_mut(thread_id)?.turns.get_mut(turn_id)?;
 
         let signature = total.signature();
@@ -825,6 +838,7 @@ impl BridgeState {
                 && last.reasoning_output_tokens > previous.usage.reasoning_output_tokens
             {
                 previous.usage.reasoning_output_tokens = last.reasoning_output_tokens;
+                previous.thread_token_usage = previous.thread_token_usage.and(thread_token_usage);
                 if !turn.start_confirmed {
                     for pending in self.pending.values_mut() {
                         if let PendingRequest::Turn { before_reply, .. } = pending {
@@ -834,6 +848,7 @@ impl BridgeState {
                                 .find(|r| r.event_id == previous.event_id)
                             {
                                 early.usage = previous.usage;
+                                early.thread_token_usage = previous.thread_token_usage;
                             }
                         }
                     }
@@ -869,6 +884,7 @@ impl BridgeState {
             requested_service_tier: if crossing { None } else { turn.tier.selected },
             completed_at_ms,
             usage: last,
+            thread_token_usage,
             estimated_latency_ms: turn
                 .request_timer
                 .finish(turn.started_at.elapsed().as_millis().min(u64::MAX as u128) as u64),
@@ -1214,6 +1230,31 @@ mod tests {
         let second = expect_usage(state.observe_server_message(&usage(7000, 100, 60)).unwrap());
         assert_eq!(second.event_id, "codex_sidebar:usage-v1:side:turn-1:2");
         assert_eq!(second.usage.output_tokens, 100);
+    }
+
+    #[test]
+    fn checkpoint_serializes_the_wire_thread_total_not_the_turn_or_last_usage() {
+        for missing in [None, Some("total"), Some("last")] {
+            let mut state = BridgeState::default();
+            fork_side_thread(&mut state);
+            start_turn(&mut state);
+            let mut msg = usage(8400, 80, 40);
+            let expected = msg["params"]["tokenUsage"]["total"].clone();
+            msg["params"]["tokenUsage"]["total"]["text"] = serde_json::json!("not telemetry");
+            if let Some(side) = missing {
+                msg["params"]["tokenUsage"][side]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("cacheWriteInputTokens");
+            }
+            let v = serde_json::to_value(state.observe_server_message(&msg).unwrap()).unwrap();
+            assert_eq!(
+                v.get("threadTokenUsage"),
+                missing.is_none().then_some(&expected)
+            );
+            assert_ne!(v.get("usage"), Some(&expected));
+            assert!(!v.to_string().contains("not telemetry"));
+        }
     }
 
     #[test]
