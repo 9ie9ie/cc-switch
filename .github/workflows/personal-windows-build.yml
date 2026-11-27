@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
   push:
     branches:
-      - codex/reasoning-token-v4.0.21
+      - codex/reasoning-token-v4.0.43
 
 permissions:
   contents: read
@@ -12,7 +12,7 @@ permissions:
 jobs:
   frontend:
     name: Frontend verification
-    runs-on: windows-2022
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -102,7 +102,7 @@ jobs:
       - name: Upload installer
         uses: actions/upload-artifact@v4
         with:
-          name: cc-switch-v4.0.21-windows-x64-reasoning-token
+          name: cc-switch-v4.0.43-windows-x64-reasoning-token
           path: |
             src-tauri/target/release/bundle/nsis/*.exe
             src-tauri/target/release/cc-switch.exe
@@ -112,6 +112,6 @@ jobs:
       - name: Upload local-only usage verifier
         uses: actions/upload-artifact@v4
         with:
-          name: cc-switch-v4.0.21-usage-verifier
+          name: cc-switch-v4.0.43-usage-verifier
           path: src-tauri/target/debug/deps/cc_switch_lib-*.exe
           if-no-files-found: error

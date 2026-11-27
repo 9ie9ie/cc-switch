@@ -5,8 +5,10 @@
 use crate::database::{lock_conn, Database};
 use crate::error::AppError;
 use crate::services::sql_helpers::{fresh_input_sql, INPUT_TOKEN_SEMANTICS_FRESH};
-use crate::services::usage_stats::effective_usage_log_filter;
-use chrono::{Duration, Local, TimeZone};
+use crate::services::usage_stats::{
+    effective_usage_log_filter, SESSION_PROXY_DEDUP_WINDOW_SECONDS,
+};
+use chrono::{Duration, Local, NaiveDate, TimeZone};
 
 /// Compute the rollup/prune cutoff aligned to a local-day boundary.
 ///
@@ -30,7 +32,11 @@ fn compute_local_midnight_cutoff(
     let next_day = target_day
         .succ_opt()
         .ok_or_else(|| AppError::Database("rollup cutoff next-day overflow".to_string()))?;
-    let naive_midnight = next_day
+    local_midnight(next_day)
+}
+
+fn local_midnight(day: NaiveDate) -> Result<i64, AppError> {
+    let naive_midnight = day
         .and_hms_opt(0, 0, 0)
         .ok_or_else(|| AppError::Database("rollup cutoff midnight overflow".to_string()))?;
 
@@ -53,6 +59,39 @@ fn compute_local_midnight_cutoff(
     };
 
     Ok(local_dt.timestamp())
+}
+
+/// Pruning a matching proxy can make a retained session count again. Defer the
+/// whole local day, rather than mixing partial-day rollups with detail rows.
+fn cutoff_preserving_dedup(conn: &rusqlite::Connection, mut cutoff: i64) -> Result<i64, AppError> {
+    let filter = effective_usage_log_filter("retained");
+    // The shared filter looks for matches in proxy_request_logs. Limit that lookup
+    // to proxies about to be pruned, but read the candidate sessions from the real table.
+    let mut stmt = conn.prepare(&format!(
+        "WITH proxy_request_logs AS (
+             SELECT * FROM main.proxy_request_logs WHERE created_at >= ?2 AND created_at < ?1
+         )
+         SELECT EXISTS (
+             SELECT 1 FROM main.proxy_request_logs retained
+             WHERE retained.created_at BETWEEN ?1 AND ?3 AND NOT ({filter})
+         )"
+    ))?;
+    while stmt.query_row(
+        rusqlite::params![
+            cutoff,
+            cutoff.saturating_sub(SESSION_PROXY_DEDUP_WINDOW_SECONDS),
+            cutoff.saturating_add(SESSION_PROXY_DEDUP_WINDOW_SECONDS),
+        ],
+        |row| row.get::<_, bool>(0),
+    )? {
+        let previous_day = Local
+            .timestamp_opt(cutoff, 0)
+            .single()
+            .and_then(|dt| dt.date_naive().pred_opt())
+            .ok_or_else(|| AppError::Database("rollup cutoff previous-day overflow".into()))?;
+        cutoff = local_midnight(previous_day)?;
+    }
+    Ok(cutoff)
 }
 
 impl Database {
@@ -114,6 +153,7 @@ impl Database {
     }
 
     fn do_rollup_and_prune(conn: &rusqlite::Connection, cutoff: i64) -> Result<u64, AppError> {
+        let cutoff = cutoff_preserving_dedup(conn, cutoff)?;
         // Aggregate old logs, merging with any pre-existing rollup rows via LEFT JOIN.
         let effective_filter = effective_usage_log_filter("l");
         let fresh_detail_input = fresh_input_sql("l");
@@ -171,6 +211,17 @@ impl Database {
 
         conn.execute(&aggregation_sql, [cutoff])
             .map_err(|e| AppError::Database(format!("Rollup aggregation failed: {e}")))?;
+
+        // Ensure legacy session rows created before durable dedup tombstones
+        // cannot be re-imported if an archived session file is touched later.
+        conn.execute(
+            "INSERT OR IGNORE INTO session_usage_dedup (data_source, request_id, semantic_id, has_entry_id)
+             SELECT 'gemini_session', request_id, request_id, 1
+             FROM proxy_request_logs
+             WHERE created_at < ?1 AND data_source = 'gemini_session'",
+            [cutoff],
+        )
+        .map_err(|e| AppError::Database(format!("Recording session dedup tombstones failed: {e}")))?;
 
         // INSERT uses the effective-log filter to exclude duplicate session rows.
         // DELETE intentionally prunes all old details so those duplicates are discarded.
@@ -539,6 +590,76 @@ mod tests {
     fn test_rollup_noop_when_no_old_data() -> Result<(), AppError> {
         let db = Database::memory()?;
         assert_eq!(db.rollup_and_prune(30)?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn fast_and_legacy_usage_keep_the_same_totals_after_pruning_and_rereading(
+    ) -> Result<(), AppError> {
+        let db = Database::memory()?;
+        let cutoff = local_dt(2020, 1, 16, 0, 0, 0).timestamp();
+        let ts = cutoff - 1;
+        {
+            let conn = crate::database::lock_conn!(db.conn);
+            conn.execute(
+                "INSERT INTO usage_daily_rollups (
+                     date, app_type, provider_id, model, request_model, pricing_model,
+                     request_count, success_count, input_tokens, output_tokens, reasoning_output_tokens,
+                     cache_read_tokens, cache_creation_tokens, input_token_semantics, total_cost_usd
+                 ) VALUES (date(?1, 'unixepoch', 'localtime'), 'codex', 'p1', 'upstream', 'alias',
+                           'priced-as', 1, 1, 80, 20, 4, 20, 2, 0, '0.125')",
+                [ts],
+            )?;
+            conn.execute(
+                "INSERT INTO proxy_request_logs (
+                     request_id, app_type, provider_id, model, request_model, pricing_model,
+                     data_source, requested_service_tier, cost_multiplier, total_cost_usd,
+                     input_tokens, output_tokens, reasoning_output_tokens, cache_read_tokens,
+                     cache_creation_tokens, input_token_semantics, latency_ms, status_code, created_at
+                 ) VALUES
+                     ('fast', 'codex', 'p1', 'upstream', 'alias', 'priced-as',
+                      'proxy', 'fast', '2.5', '0.375', 100, 42, 31, 10, 5, 1, 10, 200, ?1),
+                     ('sidebar-copy', 'codex', '_codex_sidebar', 'upstream', 'alias', 'priced-as',
+                      'codex_sidebar', NULL, '1', '0.15', 100, 42, 31, 10, 5, 1, 10, 200, ?1 + 2),
+                     ('older-independent', 'claude', 'p2', 'other', 'other', 'other',
+                      'proxy', NULL, '1', '0.25', 10, 5, 0, 0, 0, 2, 10, 200, ?1 - 172800)",
+                [ts],
+            )?;
+        }
+        let check_summary = || -> Result<(), AppError> {
+            let s = db.get_usage_summary(None, None, Some("codex"), None, None)?;
+            assert_eq!((s.total_requests, s.total_cost.as_str()), (2, "0.500000"));
+            assert_eq!((s.total_input_tokens, s.total_output_tokens), (145, 62));
+            assert_eq!(
+                (s.total_cache_read_tokens, s.total_cache_creation_tokens),
+                (30, 7)
+            );
+            assert_eq!(s.real_total_tokens, 244);
+            Ok(())
+        };
+        check_summary()?;
+        // Only the unrelated day can be pruned at the first boundary.
+        {
+            let conn = crate::database::lock_conn!(db.conn);
+            assert_eq!(Database::do_rollup_and_prune(&conn, cutoff)?, 1);
+            assert_eq!(Database::do_rollup_and_prune(&conn, cutoff)?, 0);
+        }
+        check_summary()?;
+        assert_eq!(db.rollup_and_prune(30)?, 2);
+        check_summary()?;
+        assert_eq!(db.rollup_and_prune(30)?, 0);
+        check_summary()?;
+
+        let conn = crate::database::lock_conn!(db.conn);
+        let row: (i64, i64, i64, i64, f64) = conn.query_row(
+            "SELECT request_count, output_tokens, reasoning_output_tokens,
+                    input_token_semantics, CAST(total_cost_usd AS REAL)
+             FROM usage_daily_rollups WHERE app_type = 'codex' AND provider_id = 'p1'
+               AND model = 'upstream' AND request_model = 'alias' AND pricing_model = 'priced-as'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )?;
+        assert_eq!(row, (2, 62, 35, super::INPUT_TOKEN_SEMANTICS_FRESH, 0.5));
         Ok(())
     }
 

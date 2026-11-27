@@ -15,7 +15,9 @@ use std::thread;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 mod request_timer;
+mod requested_tier;
 use request_timer::RequestTimer;
+use requested_tier::{tier_field, RequestedTier, StartTier, ThreadTier, TierChange, TurnTier};
 
 const REAL_CLI_PATH_ENV: &str = "CC_SWITCH_CODEX_REAL_CLI_PATH";
 const USAGE_PATH_ENV: &str = "CC_SWITCH_CODEX_SIDEBAR_USAGE_PATH";
@@ -74,7 +76,7 @@ fn run_app_server(real_cli: PathBuf, args: &[String]) -> io::Result<ExitStatus> 
         let _ = io::copy(&mut reader, &mut stderr);
     });
 
-    forward_server_output(child_stdout, io::stdout(), state)?;
+    forward_server_output(child_stdout, io::stdout(), state, append_record)?;
     wait_for_child(&mut child)
 }
 
@@ -106,6 +108,7 @@ fn forward_server_output<R: Read, W: Write>(
     output: R,
     stdout: W,
     state: Arc<Mutex<BridgeState>>,
+    mut persist: impl FnMut(&BridgeRecord) -> io::Result<()>,
 ) -> io::Result<()> {
     let mut reader = BufReader::new(output);
     let mut stdout = io::BufWriter::new(stdout);
@@ -115,15 +118,15 @@ fn forward_server_output<R: Read, W: Write>(
             break;
         }
 
-        // Forward first so usage persistence never delays the desktop UI.
+        // Observe replies before the client can act on them; keep disk I/O after forwarding.
+        let records = serde_json::from_slice::<Value>(trim_line_ending(&bytes))
+            .map(|value| lock_state(&state).server_records(&value))
+            .unwrap_or_default();
         stdout.write_all(&bytes)?;
         stdout.flush()?;
 
-        let record = serde_json::from_slice::<Value>(trim_line_ending(&bytes))
-            .ok()
-            .and_then(|value| lock_state(&state).observe_server_message(&value));
-        if let Some(record) = record {
-            if let Err(error) = append_record(&record) {
+        for record in records {
+            if let Err(error) = persist(&record) {
                 eprintln!("cc-switch Codex bridge could not persist telemetry: {error}");
             }
         }
@@ -146,7 +149,7 @@ fn lock_state(state: &Arc<Mutex<BridgeState>>) -> MutexGuard<'_, BridgeState> {
 struct BridgeState {
     pending: HashMap<String, PendingRequest>,
     threads: HashMap<String, ThreadInfo>,
-    turns: HashMap<String, TurnInfo>,
+    revision: u64,
 }
 
 #[derive(Debug)]
@@ -154,24 +157,54 @@ enum PendingRequest {
     Thread {
         ephemeral_hint: bool,
         model_hint: Option<String>,
+        tier: TierChange,
+        revision: u64,
+        resume_id: Option<String>,
     },
     Turn {
         thread_id: String,
         model_override: Option<String>,
         started_at: Instant,
+        tier: StartTier,
+        revision: u64,
+        before_reply: Vec<UsageRecord>,
+        tool_output: bool,
+    },
+    Settings {
+        thread_id: String,
+        turn_id: Option<String>,
+        selected: Option<RequestedTier>,
+        revision: u64,
     },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct ThreadInfo {
     ephemeral: bool,
     model: String,
+    tier: ThreadTier,
+    turns: HashMap<String, TurnInfo>,
+    live_before_start: HashMap<String, TurnTier>,
+}
+
+impl Default for ThreadInfo {
+    fn default() -> Self {
+        Self {
+            ephemeral: false,
+            model: "unknown".to_string(),
+            tier: ThreadTier::default(),
+            turns: HashMap::new(),
+            live_before_start: HashMap::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
 struct TurnInfo {
-    thread_id: String,
     model: String,
+    started_revision: u64,
+    tier: TurnTier,
+    start_confirmed: bool,
     sequence: u64,
     last_total: Option<UsageSignature>,
     last_usage: Option<UsageRecord>,
@@ -179,6 +212,24 @@ struct TurnInfo {
     first_token_ms: Option<u64>,
     timing_emitted: bool,
     request_timer: RequestTimer,
+}
+
+impl TurnInfo {
+    fn new(model: String, started_at: Instant, started_revision: u64, tier: TurnTier) -> Self {
+        Self {
+            model,
+            started_revision,
+            tier,
+            start_confirmed: false,
+            sequence: 0,
+            last_total: None,
+            last_usage: None,
+            started_at,
+            first_token_ms: None,
+            timing_emitted: false,
+            request_timer: RequestTimer::default(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -252,6 +303,8 @@ struct UsageRecord {
     thread_id: String,
     turn_id: String,
     model: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    requested_service_tier: Option<RequestedTier>,
     completed_at_ms: i64,
     usage: UsageBreakdown,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -279,6 +332,59 @@ enum BridgeRecord {
 }
 
 impl BridgeState {
+    fn next_revision(&mut self) -> u64 {
+        self.revision += 1;
+        self.revision
+    }
+
+    fn inherited_tier(&self, thread_id: &str) -> Option<RequestedTier> {
+        let tier = self.threads.get(thread_id)?.tier.selected?;
+        // An overlapping, unacknowledged write is not a known thread default.
+        let conflicted = self.pending.values().any(|pending| match pending {
+            PendingRequest::Turn {
+                thread_id: id,
+                tier:
+                    StartTier {
+                        thread_change: Some(selected),
+                        ..
+                    },
+                ..
+            }
+            | PendingRequest::Settings {
+                thread_id: id,
+                turn_id: None,
+                selected,
+                ..
+            } => id == thread_id && *selected != Some(tier),
+            PendingRequest::Thread {
+                resume_id: Some(id),
+                ..
+            } => id == thread_id,
+            _ => false,
+        });
+        (!conflicted).then_some(tier)
+    }
+
+    fn note_thread_tier(
+        pending: &mut HashMap<String, PendingRequest>,
+        thread_id: &str,
+        thread: &ThreadTier,
+        revision: u64,
+    ) {
+        for p in pending.values_mut() {
+            if let PendingRequest::Turn {
+                thread_id: id,
+                tier,
+                ..
+            } = p
+            {
+                if id == thread_id {
+                    tier.observe_thread_tier(thread.selected, revision);
+                }
+            }
+        }
+    }
+
     fn observe_client_message(&mut self, value: &Value) {
         let Some(method) = value.get("method").and_then(Value::as_str) else {
             return;
@@ -287,9 +393,9 @@ impl BridgeState {
             return;
         };
 
+        let params = value.get("params").unwrap_or(&Value::Null);
         match method {
-            "thread/start" | "thread/fork" => {
-                let params = value.get("params").unwrap_or(&Value::Null);
+            "thread/start" | "thread/fork" | "thread/resume" => {
                 let ephemeral_hint = params
                     .get("ephemeral")
                     .and_then(Value::as_bool)
@@ -298,18 +404,26 @@ impl BridgeState {
                     .get("model")
                     .and_then(Value::as_str)
                     .map(str::to_owned);
+                // RPC parameters use camelCase; the scoped TOML config override uses snake_case.
+                let tier = tier_field(params.get("serviceTier"))
+                    .or_else(|| tier_field(params.pointer("/config/service_tier")));
+                let revision = self.next_revision();
                 self.pending.insert(
                     id,
                     PendingRequest::Thread {
                         ephemeral_hint,
                         model_hint,
+                        tier,
+                        revision,
+                        resume_id: params
+                            .get("threadId")
+                            .and_then(Value::as_str)
+                            .filter(|_| method == "thread/resume")
+                            .map(str::to_owned),
                     },
                 );
             }
             "turn/start" => {
-                let Some(params) = value.get("params") else {
-                    return;
-                };
                 let Some(thread_id) = params.get("threadId").and_then(Value::as_str) else {
                     return;
                 };
@@ -317,12 +431,45 @@ impl BridgeState {
                     .get("model")
                     .and_then(Value::as_str)
                     .map(str::to_owned);
+                let tier = StartTier::from_params(params, || self.inherited_tier(thread_id));
+                let tool_output = params.get("toolOutput").is_some_and(|v| !v.is_null());
+                let revision = self.next_revision();
                 self.pending.insert(
                     id,
                     PendingRequest::Turn {
                         thread_id: thread_id.to_owned(),
                         model_override,
                         started_at: Instant::now(),
+                        tier,
+                        revision,
+                        before_reply: Vec::new(),
+                        tool_output,
+                    },
+                );
+            }
+            "thread/settings/update" | "turn/settings/update" => {
+                let Some(thread_id) = params.get("threadId").and_then(Value::as_str) else {
+                    return;
+                };
+                let Some(selected) = tier_field(params.get("serviceTier")) else {
+                    return;
+                };
+                let turn_id = if method == "turn/settings/update" {
+                    let Some(id) = params.get("turnId").and_then(Value::as_str) else {
+                        return;
+                    };
+                    Some(id.to_owned())
+                } else {
+                    None
+                };
+                let revision = self.next_revision();
+                self.pending.insert(
+                    id,
+                    PendingRequest::Settings {
+                        thread_id: thread_id.to_owned(),
+                        turn_id,
+                        selected,
+                        revision,
                     },
                 );
             }
@@ -330,12 +477,18 @@ impl BridgeState {
         }
     }
 
-    fn observe_server_message(&mut self, value: &Value) -> Option<BridgeRecord> {
+    fn server_records(&mut self, value: &Value) -> Vec<BridgeRecord> {
         if let Some(id) = value.get("id").and_then(request_key) {
-            self.observe_response(&id, value);
-            return None;
+            // A server-initiated request has a separate JSON-RPC ID namespace.
+            if value.get("method").is_none() {
+                return self.observe_response(&id, value);
+            }
+            return Vec::new();
         }
+        self.observe_notification(value).into_iter().collect()
+    }
 
+    fn observe_notification(&mut self, value: &Value) -> Option<BridgeRecord> {
         let method = value.get("method").and_then(Value::as_str)?;
         self.observe_request_timing(value, method);
         match method {
@@ -354,101 +507,151 @@ impl BridgeState {
         None
     }
 
-    fn observe_response(&mut self, id: &str, value: &Value) {
+    fn observe_response(&mut self, id: &str, value: &Value) -> Vec<BridgeRecord> {
         let Some(pending) = self.pending.remove(id) else {
-            return;
+            return Vec::new();
         };
-        let Some(result) = value.get("result") else {
-            return;
+        let Some(result) = value.get("result").filter(|v| v.is_object()) else {
+            return Vec::new();
         };
+        let received = self.next_revision();
 
         match pending {
             PendingRequest::Thread {
                 ephemeral_hint,
                 model_hint,
+                tier,
+                revision,
+                ..
             } => {
                 let Some(thread_id) = result.pointer("/thread/id").and_then(Value::as_str) else {
-                    return;
+                    return Vec::new();
                 };
-                let ephemeral = result
+                let thread = self.threads.entry(thread_id.to_owned()).or_default();
+                thread.ephemeral = result
                     .pointer("/thread/ephemeral")
                     .and_then(Value::as_bool)
-                    .unwrap_or(ephemeral_hint);
-                let model = result
+                    .unwrap_or(ephemeral_hint || thread.ephemeral);
+                if let Some(model) = result
                     .get("model")
                     .and_then(Value::as_str)
                     .map(str::to_owned)
                     .or(model_hint)
-                    .unwrap_or_else(|| "unknown".to_string());
-                self.threads
-                    .insert(thread_id.to_owned(), ThreadInfo { ephemeral, model });
+                {
+                    thread.model = model;
+                }
+                thread
+                    .tier
+                    .apply(tier_field(result.get("serviceTier")).or(tier), revision);
+                Self::note_thread_tier(&mut self.pending, thread_id, &thread.tier, received);
             }
             PendingRequest::Turn {
                 thread_id,
                 model_override,
                 started_at,
+                tier,
+                revision,
+                before_reply,
+                tool_output,
             } => {
                 let Some(turn_id) = result.pointer("/turn/id").and_then(Value::as_str) else {
-                    return;
+                    return Vec::new();
                 };
-                let model = model_override
-                    .or_else(|| {
-                        self.threads
-                            .get(&thread_id)
-                            .map(|thread| thread.model.clone())
-                    })
-                    .unwrap_or_else(|| "unknown".to_string());
-                self.turns
-                    .entry(turn_id.to_owned())
-                    .and_modify(|turn| {
-                        turn.thread_id = thread_id.clone();
-                        turn.model = model.clone();
-                    })
-                    .or_insert(TurnInfo {
-                        thread_id,
-                        model,
-                        sequence: 0,
-                        last_total: None,
-                        last_usage: None,
-                        started_at,
-                        first_token_ms: None,
-                        timing_emitted: false,
-                        request_timer: RequestTimer::default(),
-                    });
+                let thread = self.threads.entry(thread_id.clone()).or_default();
+                let model = model_override.unwrap_or_else(|| thread.model.clone());
+                let early_live = thread.live_before_start.remove(turn_id).unwrap_or_default();
+                let turn = thread.turns.entry(turn_id.to_owned()).or_insert_with(|| {
+                    TurnInfo::new(model.clone(), started_at, received, early_live)
+                });
+                // A toolOutput reply can identify a queued result on an existing
+                // turn, not a new model request. Even a delayed turn/started does
+                // not discriminate those cases; preserve the original selection.
+                if !tool_output && !turn.start_confirmed && revision <= turn.started_revision {
+                    let selected = tier.at_start(turn.started_revision);
+                    thread.tier.apply(tier.thread_change, revision);
+                    Self::note_thread_tier(&mut self.pending, &thread_id, &thread.tier, received);
+                    turn.start_confirmed = true;
+                    turn.model = model;
+                    if turn.tier.live_revision == 0 {
+                        turn.tier.selected = selected;
+                    }
+                    if let Some(tier) = selected {
+                        return before_reply
+                            .into_iter()
+                            .filter(|r| r.turn_id == turn_id)
+                            .map(|mut record| {
+                                record.requested_service_tier = Some(tier);
+                                if let Some(last) = turn.last_usage.as_mut() {
+                                    if last.event_id == record.event_id {
+                                        last.requested_service_tier = Some(tier);
+                                    }
+                                }
+                                BridgeRecord::Usage(record)
+                            })
+                            .collect();
+                    }
+                }
+            }
+            PendingRequest::Settings {
+                thread_id,
+                turn_id,
+                selected,
+                revision,
+            } => {
+                if let Some(turn_id) = turn_id {
+                    if result.get("status").and_then(Value::as_str) == Some("applied") {
+                        let thread = self.threads.entry(thread_id).or_default();
+                        if let Some(turn) = thread.turns.get_mut(&turn_id) {
+                            turn.tier
+                                .apply_live(selected, revision, turn.start_confirmed);
+                        } else {
+                            // An applied update proves the live target, not a billable start.
+                            thread
+                                .live_before_start
+                                .entry(turn_id)
+                                .or_default()
+                                .apply_live(selected, revision, false);
+                        }
+                    }
+                } else {
+                    let thread = self.threads.entry(thread_id.clone()).or_default();
+                    thread.tier.apply(Some(selected), revision);
+                    Self::note_thread_tier(&mut self.pending, &thread_id, &thread.tier, received);
+                }
             }
         }
+        Vec::new()
     }
 
     fn observe_thread_started(&mut self, value: &Value) {
         let Some(thread_id) = value.pointer("/params/thread/id").and_then(Value::as_str) else {
             return;
         };
-        let ephemeral = value
+        let thread = self.threads.entry(thread_id.to_owned()).or_default();
+        if let Some(ephemeral) = value
             .pointer("/params/thread/ephemeral")
             .and_then(Value::as_bool)
-            .unwrap_or(false);
-        self.threads
-            .entry(thread_id.to_owned())
-            .and_modify(|thread| thread.ephemeral = ephemeral)
-            .or_insert_with(|| ThreadInfo {
-                ephemeral,
-                model: "unknown".to_string(),
-            });
+        {
+            thread.ephemeral = ephemeral;
+        }
     }
 
     fn observe_thread_settings(&mut self, value: &Value) {
         let Some(thread_id) = value.pointer("/params/threadId").and_then(Value::as_str) else {
             return;
         };
-        let Some(model) = value
-            .pointer("/params/threadSettings/model")
-            .and_then(Value::as_str)
-        else {
+        let Some(settings) = value.pointer("/params/threadSettings") else {
             return;
         };
-        if let Some(thread) = self.threads.get_mut(thread_id) {
+        let revision = self.next_revision();
+        let thread = self.threads.entry(thread_id.to_owned()).or_default();
+        if let Some(model) = settings.get("model").and_then(Value::as_str) {
             thread.model = model.to_owned();
         }
+        thread
+            .tier
+            .observe(tier_field(settings.get("serviceTier")), revision);
+        Self::note_thread_tier(&mut self.pending, thread_id, &thread.tier, revision);
     }
 
     fn observe_thread_closed(&mut self, value: &Value) {
@@ -456,7 +659,15 @@ impl BridgeState {
             return;
         };
         self.threads.remove(thread_id);
-        self.turns.retain(|_, turn| turn.thread_id != thread_id);
+        self.pending.retain(|_, pending| match pending {
+            PendingRequest::Thread { resume_id, .. } => resume_id.as_deref() != Some(thread_id),
+            PendingRequest::Turn { thread_id: id, .. }
+            | PendingRequest::Settings { thread_id: id, .. } => id != thread_id,
+        });
+    }
+
+    fn turn_mut(&mut self, thread_id: &str, turn_id: &str) -> Option<&mut TurnInfo> {
+        self.threads.get_mut(thread_id)?.turns.get_mut(turn_id)
     }
 
     fn observe_turn_started(&mut self, value: &Value) {
@@ -466,28 +677,12 @@ impl BridgeState {
         let Some(turn_id) = value.pointer("/params/turn/id").and_then(Value::as_str) else {
             return;
         };
-        let model = self
-            .threads
-            .get(thread_id)
-            .map(|thread| thread.model.clone())
-            .unwrap_or_else(|| "unknown".to_string());
-        self.turns
-            .entry(turn_id.to_owned())
-            .and_modify(|turn| {
-                turn.thread_id = thread_id.to_owned();
-                turn.model = model.clone();
-            })
-            .or_insert(TurnInfo {
-                thread_id: thread_id.to_owned(),
-                model,
-                sequence: 0,
-                last_total: None,
-                last_usage: None,
-                started_at: Instant::now(),
-                first_token_ms: None,
-                timing_emitted: false,
-                request_timer: RequestTimer::default(),
-            });
+        let revision = self.next_revision();
+        let thread = self.threads.entry(thread_id.to_owned()).or_default();
+        let early_live = thread.live_before_start.remove(turn_id).unwrap_or_default();
+        thread.turns.entry(turn_id.to_owned()).or_insert_with(|| {
+            TurnInfo::new(thread.model.clone(), Instant::now(), revision, early_live)
+        });
     }
 
     fn observe_request_timing(&mut self, value: &Value, method: &str) {
@@ -497,12 +692,9 @@ impl BridgeState {
         let Some(turn_id) = value.pointer("/params/turnId").and_then(Value::as_str) else {
             return;
         };
-        let Some(turn) = self.turns.get_mut(turn_id) else {
+        let Some(turn) = self.turn_mut(thread_id, turn_id) else {
             return;
         };
-        if turn.thread_id != thread_id {
-            return;
-        }
         let at_ms = turn.started_at.elapsed().as_millis().min(u64::MAX as u128) as u64;
         match method {
             "item/started" | "item/completed" => {
@@ -538,6 +730,9 @@ impl BridgeState {
     }
 
     fn observe_agent_message_delta(&mut self, value: &Value) {
+        let Some(thread_id) = value.pointer("/params/threadId").and_then(Value::as_str) else {
+            return;
+        };
         let Some(turn_id) = value.pointer("/params/turnId").and_then(Value::as_str) else {
             return;
         };
@@ -547,7 +742,7 @@ impl BridgeState {
         if delta.is_empty() {
             return;
         }
-        if let Some(turn) = self.turns.get_mut(turn_id) {
+        if let Some(turn) = self.turn_mut(thread_id, turn_id) {
             if turn.first_token_ms.is_none() {
                 turn.first_token_ms =
                     Some(turn.started_at.elapsed().as_millis().min(u64::MAX as u128) as u64);
@@ -565,8 +760,8 @@ impl BridgeState {
         {
             return None;
         }
-        let turn = self.turns.get_mut(turn_id)?;
-        if turn.thread_id != thread_id || turn.sequence == 0 || turn.timing_emitted {
+        let turn = self.turn_mut(thread_id, turn_id)?;
+        if turn.sequence == 0 || turn.timing_emitted {
             return None;
         }
         let duration_ms = value
@@ -593,13 +788,16 @@ impl BridgeState {
     }
 
     fn observe_model_rerouted(&mut self, value: &Value) {
+        let Some(thread_id) = value.pointer("/params/threadId").and_then(Value::as_str) else {
+            return;
+        };
         let Some(turn_id) = value.pointer("/params/turnId").and_then(Value::as_str) else {
             return;
         };
         let Some(model) = value.pointer("/params/toModel").and_then(Value::as_str) else {
             return;
         };
-        if let Some(turn) = self.turns.get_mut(turn_id) {
+        if let Some(turn) = self.turn_mut(thread_id, turn_id) {
             turn.model = model.to_owned();
         }
     }
@@ -617,10 +815,7 @@ impl BridgeState {
 
         let total = UsageBreakdown::from_value(value.pointer("/params/tokenUsage/total")?)?;
         let last = UsageBreakdown::from_value(value.pointer("/params/tokenUsage/last")?)?;
-        let turn = self.turns.get_mut(turn_id)?;
-        if turn.thread_id != thread_id {
-            return None;
-        }
+        let turn = self.threads.get_mut(thread_id)?.turns.get_mut(turn_id)?;
 
         let signature = total.signature();
         if turn.last_total == Some(signature) {
@@ -630,6 +825,19 @@ impl BridgeState {
                 && last.reasoning_output_tokens > previous.usage.reasoning_output_tokens
             {
                 previous.usage.reasoning_output_tokens = last.reasoning_output_tokens;
+                if !turn.start_confirmed {
+                    for pending in self.pending.values_mut() {
+                        if let PendingRequest::Turn { before_reply, .. } = pending {
+                            if let Some(early) = before_reply
+                                .iter_mut()
+                                .rev()
+                                .find(|r| r.event_id == previous.event_id)
+                            {
+                                early.usage = previous.usage;
+                            }
+                        }
+                    }
+                }
                 return Some(previous.clone());
             }
             return None;
@@ -645,25 +853,55 @@ impl BridgeState {
             .and_then(nonnegative_u64)
             .and_then(|value| i64::try_from(value).ok())
             .unwrap_or_else(now_millis);
+        let pending_live_change = self.pending.values().any(|p| {
+            matches!(p,
+                PendingRequest::Settings { thread_id: t, turn_id: Some(u), selected, .. }
+            if t == thread_id && u == turn_id && (!turn.start_confirmed || *selected != turn.tier.selected)
+            )
+        });
+        let crossing = std::mem::take(&mut turn.tier.crossing_update) || pending_live_change;
         let record = UsageRecord {
             schema_version: 1,
             event_id: format!("{EVENT_ID_PREFIX}{thread_id}:{turn_id}:{}", turn.sequence),
             thread_id: thread_id.to_owned(),
             turn_id: turn_id.to_owned(),
             model: turn.model.clone(),
+            requested_service_tier: if crossing { None } else { turn.tier.selected },
             completed_at_ms,
             usage: last,
             estimated_latency_ms: turn
                 .request_timer
                 .finish(turn.started_at.elapsed().as_millis().min(u64::MAX as u128) as u64),
         };
+        // Usage may precede the turn/start reply. Enrich those exact event IDs
+        // only once the reply proves which turn this client request created.
+        if !turn.start_confirmed && turn.tier.live_revision == 0 && !crossing {
+            for pending in self.pending.values_mut() {
+                if let PendingRequest::Turn {
+                    thread_id: t,
+                    tool_output: false,
+                    revision,
+                    tier:
+                        StartTier {
+                            selected: Some(_), ..
+                        },
+                    before_reply,
+                    ..
+                } = pending
+                {
+                    if t == thread_id && *revision <= turn.started_revision {
+                        before_reply.push(record.clone());
+                    }
+                }
+            }
+        }
         turn.last_usage = Some(record.clone());
         Some(record)
     }
 }
 
 fn request_key(value: &Value) -> Option<String> {
-    serde_json::to_string(value).ok()
+    (value.is_string() || value.is_i64() || value.is_u64()).then(|| value.to_string())
 }
 
 fn now_millis() -> i64 {
@@ -863,6 +1101,15 @@ fn parent_process_executable() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod tier;
+
+    impl BridgeState {
+        fn observe_server_message(&mut self, message: &Value) -> Option<BridgeRecord> {
+            let mut records = self.server_records(message);
+            assert!(records.len() <= 1);
+            records.pop()
+        }
+    }
 
     fn expect_usage(record: BridgeRecord) -> UsageRecord {
         match record {
@@ -988,7 +1235,7 @@ mod tests {
         let mut state = BridgeState::default();
         fork_side_thread(&mut state);
         start_turn(&mut state);
-        state.turns.get_mut("turn-1").unwrap().started_at =
+        state.turn_mut("side", "turn-1").unwrap().started_at =
             Instant::now() - std::time::Duration::from_secs(10);
         state.observe_server_message(&serde_json::json!({
             "method": "item/agentMessage/delta",
@@ -1029,7 +1276,7 @@ mod tests {
         fork_side_thread(&mut state);
         start_turn(&mut state);
         let first = expect_usage(state.observe_server_message(&usage(6000, 800, 0)).unwrap());
-        state.turns.get_mut("turn-1").unwrap().started_at =
+        state.turn_mut("side", "turn-1").unwrap().started_at =
             Instant::now() - std::time::Duration::from_secs(10);
         state.observe_server_message(&serde_json::json!({
             "method": "item/agentMessage/delta",

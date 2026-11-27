@@ -5,10 +5,14 @@
 use crate::config::get_app_config_dir;
 use crate::database::{lock_conn, Database};
 use crate::error::AppError;
-use crate::proxy::usage::calculator::{CostCalculator, ModelPricing};
+use crate::proxy::usage::calculator::ModelPricing;
 use crate::proxy::usage::parser::TokenUsage;
+use crate::services::codex_request_tier::{
+    effective_cost_multiplier, fill_missing_tier, normalize_requested_tier,
+};
 use crate::services::session_usage::{
-    load_sync_cursors, metadata_modified_nanos, update_sync_state_on_conn, SessionSyncResult,
+    cost_columns, load_sync_cursors, metadata_modified_nanos, update_sync_state_on_conn,
+    SessionSyncResult, SyncCursors,
 };
 use crate::services::sql_helpers::INPUT_TOKEN_SEMANTICS_TOTAL;
 use crate::services::usage_stats::{
@@ -47,7 +51,20 @@ struct SidebarUsageEvent {
     completed_at_ms: i64,
     #[serde(default)]
     estimated_latency_ms: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_requested_tier")]
+    requested_service_tier: Option<String>,
     usage: SidebarTokenUsage,
+}
+
+fn deserialize_requested_tier<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    // A malformed optional field must not discard an otherwise billable event.
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(value
+        .as_str()
+        .and_then(normalize_requested_tier)
+        .map(str::to_owned))
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -78,6 +95,19 @@ struct SidebarTimingEvent {
 }
 
 impl SidebarUsageEvent {
+    fn id_matches_scope(&self) -> bool {
+        self.event_id.starts_with(&format!(
+            "{EVENT_ID_PREFIX}{}:{}:",
+            self.thread_id, self.turn_id
+        ))
+    }
+
+    fn scoped_tier(&self) -> Option<&str> {
+        self.requested_service_tier
+            .as_deref()
+            .filter(|_| self.id_matches_scope())
+    }
+
     fn validate(&self) -> Result<(), String> {
         if self.schema_version != 1 {
             return Err(format!("unsupported schemaVersion {}", self.schema_version));
@@ -177,9 +207,29 @@ pub fn sync_codex_sidebar_usage(db: &Database) -> Result<SessionSyncResult, AppE
     sync_codex_sidebar_usage_file(db, &sidebar_usage_path())
 }
 
+/// Run after the rollout importer in the same sync worker: only sidebar checks
+/// for an existing rollout row, not the other way around.
+pub(crate) fn sync_codex_sidebar_usage_with_cursors(
+    db: &Database,
+    cursors: &SyncCursors,
+) -> Result<SessionSyncResult, AppError> {
+    sync_sidebar_file_with_cursors(db, &sidebar_usage_path(), cursors)
+}
+
 fn sync_codex_sidebar_usage_file(
     db: &Database,
     path: &Path,
+) -> Result<SessionSyncResult, AppError> {
+    if !path.is_file() {
+        return Ok(SessionSyncResult::default());
+    }
+    sync_sidebar_file_with_cursors(db, path, &load_sync_cursors(db)?)
+}
+
+fn sync_sidebar_file_with_cursors(
+    db: &Database,
+    path: &Path,
+    cursors: &SyncCursors,
 ) -> Result<SessionSyncResult, AppError> {
     if !path.is_file() {
         return Ok(SessionSyncResult::default());
@@ -194,9 +244,9 @@ fn sync_codex_sidebar_usage_file(
     let modified = metadata_modified_nanos(&metadata);
     let file_len = i64::try_from(metadata.len()).unwrap_or(i64::MAX);
     let path_key = path.to_string_lossy().to_string();
-    let cursors = load_sync_cursors(db)?;
     let cursor = cursors.get(&path_key);
     let last_modified = cursor.map_or(0, |cursor| cursor.last_modified);
+    // Sidebar's existing cursor stores a byte offset in last_line_offset.
     let saved_offset = cursor.map_or(0, |cursor| cursor.last_line_offset);
 
     if modified == last_modified && saved_offset == file_len {
@@ -506,6 +556,7 @@ fn insert_sidebar_usage_on_conn(
     }
     let dedup_key = DedupKey {
         app_type: "codex",
+        data_source: "codex_sidebar",
         model,
         input_tokens: usage.input_tokens,
         output_tokens: usage.output_tokens,
@@ -536,27 +587,10 @@ fn insert_sidebar_usage_on_conn(
     let pricing = pricing_cache
         .entry(model.to_string())
         .or_insert_with(|| find_model_pricing(conn, model));
-    let costs =
-        CostCalculator::try_calculate_for_app("codex", &usage, pricing.as_ref(), Decimal::ONE);
-    let (input_cost, output_cost, cache_read_cost, cache_creation_cost, total_cost) = costs
-        .map(|cost| {
-            (
-                cost.input_cost.to_string(),
-                cost.output_cost.to_string(),
-                cost.cache_read_cost.to_string(),
-                cost.cache_creation_cost.to_string(),
-                cost.total_cost.to_string(),
-            )
-        })
-        .unwrap_or_else(|| {
-            (
-                "0".to_string(),
-                "0".to_string(),
-                "0".to_string(),
-                "0".to_string(),
-                "0".to_string(),
-            )
-        });
+    let tier = event.scoped_tier();
+    let multiplier = effective_cost_multiplier(Decimal::ONE, tier);
+    let [input_cost, output_cost, cache_read_cost, cache_creation_cost, total_cost] =
+        cost_columns("codex", &usage, pricing.as_ref(), multiplier);
 
     let inserted = conn
         .prepare_cached(
@@ -567,10 +601,11 @@ fn insert_sidebar_usage_on_conn(
                 input_cost_usd, output_cost_usd, cache_read_cost_usd,
                 cache_creation_cost_usd, total_cost_usd,
                 latency_ms, first_token_ms, status_code, error_message, session_id,
-                provider_type, is_streaming, cost_multiplier, created_at, data_source
+                provider_type, is_streaming, cost_multiplier, created_at, data_source,
+                requested_service_tier
              ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
-                ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27
+                ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28
              )",
         )
         .and_then(|mut statement| {
@@ -599,9 +634,10 @@ fn insert_sidebar_usage_on_conn(
                 event.thread_id,
                 Some("codex_sidebar"),
                 1i64,
-                "1.0",
+                format!("{multiplier:.1}"),
                 created_at,
                 "codex_sidebar",
+                tier,
             ])
         })
         .map_err(|error| {
@@ -650,6 +686,10 @@ fn enrich_recorded_sidebar_usage_on_conn(
                 // A timing-only mapping does not mean the first usage was imported.
                 return Ok(None);
             };
+            if !event.id_matches_scope() {
+                // Do not bind a legacy row to a conflicting thread or turn on replay.
+                return Ok(Some(false));
+            }
             // Preserve identity for legacy detail rows that predate the event map.
             conn.execute(
                 "INSERT INTO codex_sidebar_event_map (
@@ -701,10 +741,44 @@ fn enrich_recorded_sidebar_usage_on_conn(
             ],
         )?;
     }
+    // Fingerprint matches also create event-map entries. Even on replay they
+    // identify the dedup target, not the request whose price may be changed.
+    let tier_filled = if let Some(tier) = event.scoped_tier().filter(|_| target.0 == event.event_id)
+    {
+        let same_row: bool = conn
+            .prepare_cached(
+                "SELECT EXISTS(
+                    SELECT 1 FROM proxy_request_logs
+                     WHERE request_id = ?1 AND app_type = 'codex'
+                       AND COALESCE(data_source, 'proxy') = ?2
+                       AND (session_id IS NULL OR session_id = ?3)
+                       AND LOWER(model) = LOWER(?4)
+                       AND input_tokens = ?5 AND output_tokens = ?6
+                       AND cache_read_tokens = ?7 AND cache_creation_tokens = ?8
+                       AND requested_service_tier IS NULL
+                )",
+            )?
+            .query_row(
+                rusqlite::params![
+                    event.event_id,
+                    target.1,
+                    event.thread_id,
+                    model,
+                    usage.input_tokens,
+                    usage.output_tokens,
+                    usage.cache_read_tokens,
+                    usage.cache_creation_tokens
+                ],
+                |row| row.get(0),
+            )?;
+        same_row && fill_missing_tier(conn, &event.event_id, Some(tier))?
+    } else {
+        false
+    };
     if updated > 0 {
         crate::usage_events::notify_log_recorded();
     }
-    Ok(Some(updated > 0))
+    Ok(Some(updated > 0 || tier_filled))
 }
 
 fn request_data_source_on_conn(
@@ -900,6 +974,246 @@ mod tests {
                 ))
             })?
             .collect::<Result<Vec<_>, _>>()?)
+    }
+
+    fn tier_and_cost(
+        conn: &rusqlite::Connection,
+        id: &str,
+    ) -> Result<(Option<String>, Decimal, Decimal), AppError> {
+        let (tier, multiplier, total): (Option<String>, String, String) = conn.query_row(
+            "SELECT requested_service_tier, cost_multiplier, total_cost_usd
+             FROM proxy_request_logs WHERE request_id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        Ok((tier, multiplier.parse().unwrap(), total.parse().unwrap()))
+    }
+
+    fn seed_request(conn: &rusqlite::Connection, id: &str, source: &str) -> Result<(), AppError> {
+        conn.execute(
+            "INSERT INTO proxy_request_logs (
+                request_id, provider_id, app_type, model, input_tokens, output_tokens,
+                reasoning_output_tokens, cache_read_tokens, cache_creation_tokens,
+                input_token_semantics, latency_ms, status_code, session_id, created_at,
+                data_source, input_cost_usd, total_cost_usd, cost_multiplier
+             ) VALUES (?1, 'fixture', 'codex', 'gpt-5.6-sol', 1000, 80, 40, 100, 5,
+                ?3, 0, 200, 'thread-side', 1800000000, ?2, '0.1', '0.125', '1.25')",
+            rusqlite::params![id, source, INPUT_TOKEN_SEMANTICS_TOTAL],
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn only_the_requested_tier_prices_each_sidebar_request() -> Result<(), AppError> {
+        use serde_json::{json, Value};
+
+        let db = Database::memory()?;
+        let conn = lock_conn!(db.conn);
+        let mut pricing = HashMap::from([(
+            "gpt-5.6-sol".into(),
+            Some(ModelPricing::from_strings("2", "10", "1", "4").unwrap()),
+        )]);
+        let fields = [
+            (None, None),
+            (Some(Value::Null), None),
+            (Some(json!("future-tier")), None),
+            (Some(json!({"serviceTier": "fast"})), None),
+            (Some(json!(2)), None),
+            (Some(json!("priority")), Some("fast")),
+            (Some(json!("fast")), Some("fast")),
+            (Some(json!("standard")), Some("default")),
+            (Some(json!("default")), Some("default")),
+            (Some(json!("auto")), Some("auto")),
+        ];
+        let count = fields.len();
+        for (i, (raw, expected)) in fields.into_iter().enumerate() {
+            let id = format!("{EVENT_ID_PREFIX}thread-side:turn-side:{}", i + 1);
+            let mut value = event(&id, 1000, 80, 40);
+            value["serviceTier"] = json!("priority");
+            value["service_tier"] = json!("fast");
+            value["requested_service_tier"] = json!("fast");
+            if let Some(raw) = raw {
+                value["requestedServiceTier"] = raw;
+            }
+            let SidebarSpoolEvent::Usage(e) = serde_json::from_value(value).unwrap() else {
+                panic!("expected a usage event");
+            };
+            assert!(insert_sidebar_usage_on_conn(&conn, &e, &mut pricing)?);
+            assert!(!insert_sidebar_usage_on_conn(&conn, &e, &mut pricing)?);
+            let multiplier = Decimal::from(if expected == Some("fast") { 2 } else { 1 });
+            assert_eq!(
+                tier_and_cost(&conn, &id)?,
+                (
+                    expected.map(str::to_owned),
+                    multiplier,
+                    Decimal::new(271, 5) * multiplier
+                )
+            );
+        }
+        let rows = billing_snapshot(&conn)?;
+        assert_eq!(rows.len(), count);
+        for (_, tokens, amounts) in rows {
+            assert_eq!(tokens, [1000, 80, 100, 5, INPUT_TOKEN_SEMANTICS_TOTAL]);
+            assert_eq!(
+                amounts[..4]
+                    .iter()
+                    .map(|v| v.parse::<Decimal>().unwrap())
+                    .collect::<Vec<_>>(),
+                [
+                    Decimal::new(179, 5),
+                    Decimal::new(8, 4),
+                    Decimal::new(1, 4),
+                    Decimal::new(2, 5)
+                ]
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stable_request_id_fills_a_missing_tier_once_at_the_original_price() -> Result<(), AppError> {
+        let id = "codex_sidebar:usage-v1:thread-side:turn-side:1";
+        for source in ["codex_sidebar", "codex_session", "proxy"] {
+            let db = Database::memory()?;
+            let conn = lock_conn!(db.conn);
+            seed_request(&conn, id, source)?;
+            let mut e: SidebarUsageEvent = serde_json::from_value(event(id, 1000, 80, 40)).unwrap();
+            let mut pricing = HashMap::new();
+            e.requested_service_tier = Some("fast".into());
+            e.thread_id = "other-thread".into();
+            assert!(!insert_sidebar_usage_on_conn(&conn, &e, &mut pricing)?);
+            e.thread_id = "thread-side".into();
+            e.requested_service_tier = None;
+            assert!(!insert_sidebar_usage_on_conn(&conn, &e, &mut pricing)?);
+            let before = tier_and_cost(&conn, id)?;
+            assert_eq!(before, (None, Decimal::new(125, 2), Decimal::new(125, 3)));
+
+            e.requested_service_tier = Some("fast".into());
+            e.usage.cached_input_tokens += 1;
+            assert!(!insert_sidebar_usage_on_conn(&conn, &e, &mut pricing)?);
+            e.usage.cached_input_tokens -= 1;
+            e.turn_id = "another-turn".into();
+            assert!(!insert_sidebar_usage_on_conn(&conn, &e, &mut pricing)?);
+            e.turn_id = "turn-side".into();
+            assert_eq!(tier_and_cost(&conn, id)?, before);
+
+            assert!(insert_sidebar_usage_on_conn(&conn, &e, &mut pricing)?);
+            for tier in [Some("fast"), None, Some("default")] {
+                e.requested_service_tier = tier.map(str::to_owned);
+                assert!(!insert_sidebar_usage_on_conn(&conn, &e, &mut pricing)?);
+            }
+            assert_eq!(
+                tier_and_cost(&conn, id)?,
+                (
+                    Some("fast".into()),
+                    Decimal::new(25, 1),
+                    Decimal::new(25, 2)
+                )
+            );
+            let rows = billing_snapshot(&conn)?;
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].2[0], "0.1");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unpriced_fast_request_keeps_its_multiplier_for_backfill() -> Result<(), AppError> {
+        let db = Database::memory()?;
+        let conn = lock_conn!(db.conn);
+        let model = "sidebar-tier-test-model";
+        let id = "codex_sidebar:usage-v1:thread-side:turn-side:1";
+        let mut value = event(id, 1000, 80, 40);
+        value["model"] = serde_json::json!(model);
+        value["requestedServiceTier"] = serde_json::json!("fast");
+        let e: SidebarUsageEvent = serde_json::from_value(value).unwrap();
+        let mut pricing = HashMap::from([(model.to_owned(), None)]);
+        assert!(insert_sidebar_usage_on_conn(&conn, &e, &mut pricing)?);
+        let multiplier = Decimal::from(2);
+        assert_eq!(
+            tier_and_cost(&conn, id)?,
+            (Some("fast".into()), multiplier, Decimal::ZERO)
+        );
+        conn.execute(
+            "INSERT INTO model_pricing (model_id, display_name, input_cost_per_million,
+                output_cost_per_million, cache_read_cost_per_million, cache_creation_cost_per_million)
+             VALUES (?1, ?1, '2', '10', '1', '4')",
+            [model],
+        )?;
+        for changed in [1, 0] {
+            assert_eq!(
+                Database::backfill_missing_usage_costs_on_conn(&conn, Some(model))?,
+                changed
+            );
+            assert!(!insert_sidebar_usage_on_conn(&conn, &e, &mut pricing)?);
+            assert_eq!(
+                tier_and_cost(&conn, id)?,
+                (Some("fast".into()), multiplier, Decimal::new(542, 5))
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn fingerprint_overlap_does_not_authorize_repricing_on_replay() -> Result<(), AppError> {
+        for source in ["proxy", "codex_session"] {
+            let db = Database::memory()?;
+            let dir = tempdir().unwrap();
+            let path = dir.path().join("sidebar.jsonl");
+            let cursors = load_sync_cursors(&db)?;
+            // As in a sync pass, the surviving row exists after the cursor snapshot.
+            let original_rows = {
+                let conn = lock_conn!(db.conn);
+                seed_request(&conn, "survivor", source)?;
+                if source == "codex_session" {
+                    // v4.0.43 permits proxy request-model aliases for rollout, not sidebar.
+                    seed_request(&conn, "alias-only-proxy", "proxy")?;
+                    conn.execute(
+                        "UPDATE proxy_request_logs SET request_model = model, model = 'upstream'
+                         WHERE request_id = 'alias-only-proxy'",
+                        [],
+                    )?;
+                }
+                billing_snapshot(&conn)?
+            };
+            let first = "codex_sidebar:usage-v1:thread-side:turn-side:1";
+            let second = "codex_sidebar:usage-v1:thread-side:turn-side:2";
+            let fast = |id: &str| {
+                let mut value = event(id, 1000, 80, 40);
+                value["requestedServiceTier"] = serde_json::json!("priority");
+                value
+            };
+            append_value(&path, &fast(first));
+            append_value(&path, &event(second, 1000, 80, 40));
+            let initial = sync_sidebar_file_with_cursors(&db, &path, &cursors)?;
+            assert!(initial.errors.is_empty(), "{:?}", initial.errors);
+            assert_eq!((initial.imported, initial.skipped), (0, 2));
+            let original_price = (None, Decimal::new(125, 2), Decimal::new(125, 3));
+            assert_eq!(
+                tier_and_cost(&*lock_conn!(db.conn), "survivor")?,
+                original_price
+            );
+
+            // Both a replay of Fast and new evidence for a previously unlabelled
+            // sample hit the persisted map; neither is an independent ID match.
+            append_value(&path, &fast(first));
+            append_value(&path, &fast(second));
+            let replay = sync_sidebar_file_with_cursors(&db, &path, &load_sync_cursors(&db)?)?;
+            assert!(replay.errors.is_empty(), "{:?}", replay.errors);
+            assert_eq!((replay.imported, replay.skipped), (0, 2));
+
+            let conn = lock_conn!(db.conn);
+            let mapped: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM codex_sidebar_event_map WHERE target_request_id = 'survivor'
+                   AND target_data_source = ?1 AND event_id IN (?2, ?3)",
+                rusqlite::params![source, first, second],
+                |r| r.get(0),
+            )?;
+            assert_eq!(mapped, 2);
+            assert_eq!(billing_snapshot(&conn)?, original_rows);
+            assert_eq!(tier_and_cost(&conn, "survivor")?, original_price);
+        }
+        Ok(())
     }
 
     #[test]

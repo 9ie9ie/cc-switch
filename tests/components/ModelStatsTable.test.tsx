@@ -24,6 +24,8 @@ const stat = (overrides: Partial<ModelStats>): ModelStats => ({
   totalCost: "0.01",
   avgCostPerRequest: "0.01",
   successRate: 100,
+  cacheReadTokens: 0,
+  cacheableInputTokens: 0,
   ...overrides,
 });
 
@@ -34,6 +36,8 @@ describe("ModelStatsTable", () => {
       data: [
         stat({
           requestCount: 2,
+          cacheReadTokens: 873,
+          cacheableInputTokens: 1_000,
           speedOutputTokens: 1_200,
           speedGenerationMs: 10_000,
           estSpeedOutputTokens: 1_000,
@@ -51,7 +55,8 @@ describe("ModelStatsTable", () => {
     });
     render(<ModelStatsTable range={{ preset: "7d" }} refreshIntervalMs={0} />);
 
-    expect(screen.getAllByRole("columnheader")).toHaveLength(6);
+    expect(screen.getAllByRole("columnheader")).toHaveLength(7);
+    expect(screen.getByRole("cell", { name: "87.3%" })).toBeInTheDocument();
     expect(
       screen.queryByRole("columnheader", { name: /firstToken/ }),
     ).not.toBeInTheDocument();
@@ -59,7 +64,7 @@ describe("ModelStatsTable", () => {
     const rows = screen.getAllByRole("row").slice(1);
     expect(rows[0].lastElementChild).toHaveTextContent(/^120tok\/s$/);
     expect(rows[1].lastElementChild).toHaveTextContent("≈90tok/s");
-    for (const row of rows) expect(row.children).toHaveLength(6);
+    for (const row of rows) expect(row.children).toHaveLength(7);
   });
 
   it.each([10_000, 0, undefined])(
@@ -94,8 +99,8 @@ describe("ModelStatsTable", () => {
       expect(row.lastElementChild).toHaveTextContent(
         estSpeedDurationMs ? /^≈100tok\/s$/ : /^—$/,
       );
-      expect(row.children).toHaveLength(6);
-      expect(screen.getAllByRole("columnheader")).toHaveLength(6);
+      expect(row.children).toHaveLength(7);
+      expect(screen.getAllByRole("columnheader")).toHaveLength(7);
       expect(
         screen.queryByRole("columnheader", {
           name: /latency|firstToken|duration|whole.?turn/i,
@@ -110,7 +115,7 @@ describe("ModelStatsTable", () => {
     render(<ModelStatsTable range={{ preset: "7d" }} refreshIntervalMs={0} />);
     expect(screen.getByRole("cell", { name: "usage.noData" })).toHaveAttribute(
       "colspan",
-      "6",
+      "7",
     );
   });
 });
